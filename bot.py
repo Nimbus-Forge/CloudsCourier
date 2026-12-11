@@ -19,6 +19,7 @@ ids = itertools.count(1)
 queue = asyncio.Queue()
 tasks = {}    # id -> {"name", "state", "job"}
 pending = {}  # menu message id -> source
+deletes = {}  # menu message id -> cloud path
 
 
 async def run(*cmd):
@@ -32,6 +33,14 @@ async def run(*cmd):
     if p.returncode:
         raise RuntimeError(out[-800:])
     return out
+
+
+def split(path):
+    """'r:a/b.txt' -> ('r:a/', 'b.txt')"""
+    name = re.split(r"[:/]", path)[-1]
+    if ":" not in path or path.startswith("-") or not name:
+        raise IndexError
+    return path[:-len(name)], name
 
 
 async def fetch(source, folder):
@@ -106,10 +115,10 @@ async def choose(msg, source):
 async def help_(_, m):
     await m.reply("Send a file, a direct link or a t.me link.\n/yt URL\n/remotes\n"
                   "/ls remote:folder\n/search remote: word\n/get remote:file\n"
-                  "/copy source:path dest:path\n/tasks\n/cancel ID")
+                  "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/tasks\n/cancel ID")
 
 
-@app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "yt", "tasks", "cancel"]))
+@app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "move", "rename", "delete", "yt", "tasks", "cancel"]))
 async def commands(_, m):
     cmd, *a = m.command
     try:
@@ -129,6 +138,22 @@ async def commands(_, m):
         elif cmd == "copy":
             src, dst = a[0], a[1]
             await add(m, f"copy {src}", lambda: run("rclone", "copy", "--", src, dst))
+        elif cmd == "move":
+            src, folder = a[0], a[1]
+            name = split(src)[1]
+            dst = folder + name if folder.endswith((":", "/")) else f"{folder}/{name}"
+            await add(m, f"move {src}", lambda: run("rclone", "moveto", "--", src, dst))
+        elif cmd == "rename":
+            src, new = a[0], a[1]
+            if "/" in new or ":" in new:
+                raise IndexError
+            dst = split(src)[0] + new
+            await add(m, f"rename {src}", lambda: run("rclone", "moveto", "--", src, dst))
+        elif cmd == "delete":
+            split(a[0])
+            menu = await m.reply(f"Delete {a[0]}?", reply_markup=Kb(
+                [[Btn("Yes, delete", "del"), Btn("No", "keep")]]))
+            deletes[menu.id] = a[0]
         elif cmd == "tasks":
             await m.reply("\n".join(f"{i}: {t['state']} - {t['name']}"
                                     for i, t in list(tasks.items())[-20:]) or "No tasks")
@@ -168,6 +193,12 @@ async def incoming(_, m):
 
 @app.on_callback_query(filters.user(OWNER))
 async def picked(_, q):
+    if q.data in ("del", "keep"):
+        path = deletes.pop(q.message.id, None)
+        if not path or q.data == "keep":
+            return await q.message.edit("Nothing deleted")
+        await q.message.edit(f"Deleting {path}")
+        return await add(q.message, f"delete {path}", lambda: run("rclone", "deletefile", "--", path))
     source = pending.pop(q.message.id, None)
     if not source:
         return await q.answer("Expired. Send it again")
