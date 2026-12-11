@@ -4,7 +4,7 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle, utils
-from pyrogram.types import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb
+from pyrogram.types import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb
 
 utils.MIN_CHANNEL_ID = -1009999999999  # allow newer channel IDs
 
@@ -127,7 +127,7 @@ async def commands(_, m):
         elif cmd == "ls":
             await m.reply((await run("rclone", "lsf", "--", a[0]))[:3500] or "Empty")
         elif cmd == "search":
-            out = await run("rclone", "lsf", "-R", "--ignore-case", "--include", f"*{a[1]}*", "--", a[0])
+            out = await run("rclone", "lsf", "-R", "--files-only", "--ignore-case", "--include", f"*{a[1]}*", "--", a[0])
             await m.reply(out[:3500] or "No matches")
         elif cmd == "get":
             await choose(m, ("cloud", a[0]))
@@ -208,6 +208,12 @@ async def picked(_, q):
 
 async def main():
     await app.start()
+    await app.set_bot_commands([BotCommand(c, d) for c, d in [
+        ("search", "Find a file: gdrive: word"), ("ls", "List a folder"),
+        ("get", "Fetch a cloud file"), ("copy", "Copy a file"), ("move", "Move a file"),
+        ("rename", "Rename a file"), ("delete", "Delete a file"), ("yt", "Download a video"),
+        ("remotes", "Connected clouds"), ("tasks", "Task status"), ("cancel", "Stop a task"),
+        ("help", "All commands")]])
     job = asyncio.create_task(worker())
     print("Bot started")
     await idle()

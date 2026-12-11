@@ -35,9 +35,9 @@
 
 ## File Processing
 
-- 🟡 23. Rename
-- 🟡 24. Copy and move
-- 🟡 25. Delete
+- ✅ 23. Rename
+- ✅ 24. Copy and move
+- ✅ 25. Delete
 - ⬜ 26. Thumbnails
 - ⬜ 27. Archive extraction
 - ⬜ 28. Archive creation
