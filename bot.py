@@ -1,4 +1,4 @@
-import asyncio, itertools, os, re, shutil, tempfile
+import asyncio, datetime, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -14,6 +14,14 @@ app = Client("filebot", api_id=int(os.environ["API_ID"]), api_hash=os.environ["A
              bot_token=os.environ["BOT_TOKEN"])
 mine = filters.private & filters.user(OWNER)
 TG_LINK = re.compile(r"https://t\.me/(c/)?([\w]+)/(?:\d+/)?(\d+)")
+
+CONF = os.environ.get("RCLONE_CONFIG", "/content/rclone.conf")
+PASS = os.environ.get("CONF_PASS")
+CID, CSEC = os.environ.get("GD_CLIENT_ID"), os.environ.get("GD_CLIENT_SECRET")
+BACKUP = "gdrive:CloudsCourier/rclone.enc"
+REDIRECT = "http://localhost:53682/"
+NAME = re.compile(r"[A-Za-z0-9_]{1,20}")
+waiting = {}  # chat id -> name of the Drive account being added
 
 ids = itertools.count(1)
 queue = asyncio.Queue()
@@ -41,6 +49,38 @@ def split(path):
     if ":" not in path or path.startswith("-") or not name:
         raise IndexError
     return path[:-len(name)], name
+
+
+async def backup():
+    if not PASS:
+        return "Not backed up: add the CONF_PASS secret"
+    await run("openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:CONF_PASS",
+              "-in", CONF, "-out", "/tmp/r.enc")
+    await run("rclone", "copyto", "/tmp/r.enc", BACKUP)
+    return "Backup saved (encrypted)"
+
+
+async def restore():
+    if not PASS:
+        return
+    try:
+        await run("rclone", "copyto", BACKUP, "/tmp/r.enc")
+        await run("openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:CONF_PASS",
+                  "-in", "/tmp/r.enc", "-out", "/tmp/r.conf")
+        shutil.copy("/tmp/r.conf", CONF)
+        print("Accounts restored from backup")
+    except Exception as e:
+        print("No backup restored:", str(e)[-200:])
+
+
+def exchange(code):
+    data = urllib.parse.urlencode({"code": code, "client_id": CID, "client_secret": CSEC,
+                                   "redirect_uri": REDIRECT, "grant_type": "authorization_code"}).encode()
+    with urllib.request.urlopen("https://oauth2.googleapis.com/token", data, timeout=30) as r:
+        t = json.load(r)
+    exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=t["expires_in"])
+    return json.dumps({"access_token": t["access_token"], "token_type": "Bearer",
+                       "refresh_token": t["refresh_token"], "expiry": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
 
 
 async def fetch(source, folder):
@@ -115,7 +155,7 @@ async def choose(msg, source):
 async def help_(_, m):
     await m.reply("Send a file, a direct link or a t.me link.\n/yt URL\n/remotes\n"
                   "/ls remote:folder\n/search remote: word\n/get remote:file\n"
-                  "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/tasks\n/cancel ID")
+                  "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/addmega name email password\n/addgdrive name\n/removeremote name\n/tasks\n/cancel ID")
 
 
 @app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "move", "rename", "delete", "yt", "tasks", "cancel"]))
@@ -170,8 +210,62 @@ async def commands(_, m):
         await m.reply(f"Error: {str(e)[-1000:]}")
 
 
+@app.on_message(mine & filters.command(["addmega", "addgdrive", "removeremote"]))
+async def accounts(_, m):
+    cmd, *a = m.command
+    say = lambda t: app.send_message(m.chat.id, t)
+    try:
+        name = a[0]
+        if not NAME.fullmatch(name):
+            return await say("Use letters, numbers and _ only, up to 20 characters")
+        have = (await run("rclone", "listremotes")).split()
+        if cmd == "removeremote":
+            if name == "gdrive" or f"{name}:" not in have:
+                return await say("Can't remove that one")
+            await run("rclone", "config", "delete", name)
+            return await say(f"Removed {name}. {await backup()}")
+        if f"{name}:" in have:
+            return await say("That name is taken. Pick another")
+        if cmd == "addmega":
+            email, pw = a[1], a[2]
+            try:
+                await m.delete()  # remove the password from the chat
+            except Exception:
+                pass
+            await run("rclone", "config", "create", name, "mega", "user", email, "pass", pw)
+            await say(f"MEGA account {name}: connected. {await backup()}")
+        else:
+            if not (CID and CSEC):
+                return await say("Add GD_CLIENT_ID and GD_CLIENT_SECRET secrets first")
+            waiting[m.chat.id] = name
+            q = urllib.parse.urlencode({"client_id": CID, "redirect_uri": REDIRECT, "response_type": "code",
+                                        "scope": "https://www.googleapis.com/auth/drive",
+                                        "access_type": "offline", "prompt": "consent"})
+            await say("1. Open this link and sign in.\n2. The next page will fail to load. That is normal.\n"
+                      "3. Copy the full address from the address bar and send it here.\n\n"
+                      "https://accounts.google.com/o/oauth2/auth?" + q)
+    except IndexError:
+        await say("Check the command. See /help")
+    except Exception as e:
+        await say(f"Error: {str(e)[-300:]}")
+
+
 @app.on_message(mine & (filters.media | filters.text))
 async def incoming(_, m):
+    if m.text and m.chat.id in waiting and "code=" in m.text:
+        name = waiting.pop(m.chat.id)
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(m.text.strip()).query).get("code", [""])[0]
+        try:
+            await m.delete()
+        except Exception:
+            pass
+        try:
+            token = await asyncio.to_thread(exchange, code)
+            await run("rclone", "config", "create", name, "drive", "scope", "drive",
+                      "client_id", CID, "client_secret", CSEC, "token", token)
+            return await app.send_message(m.chat.id, f"Google Drive {name}: connected. {await backup()}")
+        except Exception as e:
+            return await app.send_message(m.chat.id, f"Sign-in failed: {str(e)[-300:]}")
     if m.media:
         return await choose(m, ("msg", m))
     link = TG_LINK.match(m.text)
@@ -207,12 +301,14 @@ async def picked(_, q):
 
 
 async def main():
+    await restore()
     await app.start()
     await app.set_bot_commands([BotCommand(c, d) for c, d in [
         ("search", "Find a file: gdrive: word"), ("ls", "List a folder"),
         ("get", "Fetch a cloud file"), ("copy", "Copy a file"), ("move", "Move a file"),
         ("rename", "Rename a file"), ("delete", "Delete a file"), ("yt", "Download a video"),
-        ("remotes", "Connected clouds"), ("tasks", "Task status"), ("cancel", "Stop a task"),
+        ("addmega", "Connect MEGA"), ("addgdrive", "Connect Google Drive"),
+        ("removeremote", "Disconnect an account"), ("remotes", "Connected clouds"), ("tasks", "Task status"), ("cancel", "Stop a task"),
         ("help", "All commands")]])
     job = asyncio.create_task(worker())
     print("Bot started")
