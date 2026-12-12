@@ -1,4 +1,4 @@
-import asyncio, datetime, shlex, time, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
+import asyncio, contextvars, datetime, shlex, signal, time, xml.etree.ElementTree as ET, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -23,6 +23,12 @@ REDIRECT = "http://localhost:53682/"
 NAME = re.compile(r"[A-Za-z0-9_]{1,20}")
 waiting = {}  # chat id -> name of the Drive account being added
 
+TORRENT = os.environ.get("ENABLE_TORRENT") == "1"  # leave off on Colab
+TORZNAB, TKEY = os.environ.get("TORZNAB_URL"), os.environ.get("TORZNAB_KEY", "")
+TORRENT_OFF = "Torrents are off. Colab restricts them, so turn them on only on your own server (ENABLE_TORRENT=1)."
+SITES = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "vimeo.com", "www.vimeo.com")
+cur = contextvars.ContextVar("tid")
+
 ids = itertools.count(1)
 queue = asyncio.Queue()
 tasks = {}    # id -> {"name", "state", "job"}
@@ -30,12 +36,20 @@ pending = {}  # menu message id -> source
 deletes = {}  # menu message id -> cloud path
 
 
+def track(p, add=True):
+    t = tasks.get(cur.get(None))
+    if t is not None:
+        (t.setdefault("pids", set()).add if add else t.setdefault("pids", set()).discard)(p.pid)
+
+
 async def run(*cmd):
     p = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    track(p)
     try:
         out = (await p.communicate())[0].decode(errors="replace")
     finally:
+        track(p, False)
         if p.returncode is None:
             p.kill()
     if p.returncode:
@@ -89,6 +103,7 @@ async def rclone(sub, *paths, status=None):
         "rclone", sub, "--use-json-log", "--stats", "3s", "--", *paths,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     errors = []
+    track(p)
     try:
         async for line in p.stderr:
             try:
@@ -103,10 +118,46 @@ async def rclone(sub, *paths, status=None):
                 errors.append(o.get("msg", ""))
         await p.wait()
     finally:
+        track(p, False)
         if p.returncode is None:
             p.kill()
     if p.returncode:
         raise RuntimeError("\n".join(errors)[-800:] or "rclone failed")
+
+
+async def ytdlp(url, folder, args, status):
+    p = await asyncio.create_subprocess_exec(
+        "yt-dlp", "--newline", "--no-playlist", *args, "-o", f"{folder}/%(title).100s.%(ext)s", "--", url,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    track(p)
+    out = []
+    try:
+        async for line in p.stdout:
+            t = line.decode(errors="replace").strip()
+            out.append(t)
+            if t.startswith("[download]") and "%" in t:
+                await status.set(t[10:].strip())
+        await p.wait()
+    finally:
+        track(p, False)
+        if p.returncode is None:
+            p.kill()
+    if p.returncode:
+        raise RuntimeError("\n".join(out[-5:]))
+
+
+def torznab(q):
+    url = TORZNAB + "?" + urllib.parse.urlencode({"t": "search", "q": q, "apikey": TKEY})
+    with urllib.request.urlopen(url, timeout=30) as r:
+        root = ET.fromstring(r.read())
+    ns = {"t": "http://torznab.com/schemas/2015/feed"}
+    out = []
+    for it in root.iter("item"):
+        at = {a.get("name"): a.get("value") for a in it.findall("t:attr", ns)}
+        enc = it.find("enclosure")
+        link = at.get("magneturl") or (enc.get("url") if enc is not None else it.findtext("link"))
+        out.append((it.findtext("title", ""), int(at.get("size") or 0), int(at.get("seeders") or 0), link))
+    return sorted(out, key=lambda x: -x[2])[:8]
 
 
 async def backup():
@@ -142,7 +193,7 @@ def exchange(code):
 
 
 async def fetch(source, folder, status):
-    kind, value = source
+    kind, value, *extra = source
     if kind == "url":
         await status.set("Downloading...", True)
         await run("aria2c", "-x8", "-d", folder, "--", value)
@@ -152,7 +203,20 @@ async def fetch(source, folder, status):
             await run("aria2c", "-x8", "-d", folder, "--", u)
     elif kind == "yt":
         await status.set("Downloading video...", True)
-        await run("yt-dlp", "-o", f"{folder}/%(title).100s.%(ext)s", "--", value)
+        await ytdlp(value, folder, extra[0] if extra else [], status)
+    elif kind in ("torrent", "torrentmsg"):
+        if not TORRENT:
+            raise RuntimeError(TORRENT_OFF)
+        src, tdir = value, None
+        if kind == "torrentmsg":
+            tdir = tempfile.mkdtemp()
+            src = await app.download_media(value, file_name=tdir + "/")
+        await status.set("Downloading torrent...", True)
+        try:
+            await run("aria2c", "--seed-time=0", "--bt-stop-timeout=900", "-d", folder, "--", src)
+        finally:
+            if tdir:
+                shutil.rmtree(tdir, ignore_errors=True)
     elif kind == "cloud":
         info = json.loads(await run("rclone", "lsjson", "--stat", "--", value))
         target = folder
@@ -209,6 +273,7 @@ async def worker():
             continue
         t["state"] = "running"
         await msg.reply(f"Task {tid} started")
+        cur.set(tid)
         t["job"] = asyncio.create_task(make())
         try:
             await t["job"]
@@ -234,6 +299,16 @@ def dest_kb(st):
     return Kb(rows + [[Btn("▶ Start", "go"), Btn("✖ Cancel", "cancel")]])
 
 
+async def ytmenu(m, url):
+    info = json.loads(await run("yt-dlp", "-J", "--no-playlist", "--", url))
+    hs = sorted({f["height"] for f in info.get("formats", [])
+                 if f.get("height") and f.get("vcodec") != "none"}, reverse=True)[:5]
+    rows = [[Btn(f"{h}p", f"q:{h}")] for h in hs] + [[Btn("Best", "q:best"), Btn("🎵 MP3", "q:mp3")]]
+    menu = await m.reply(f"{str(info.get('title', 'Video'))[:80]}\nPick a quality:",
+                         reply_markup=Kb(rows), quote=True)
+    pending[menu.id] = {"yt": url}
+
+
 async def choose(msg, source):
     remotes = (await run("rclone", "listremotes")).split()
     st = {"src": source, "opts": ["tg"] + remotes, "sel": set()}
@@ -246,10 +321,10 @@ async def choose(msg, source):
 async def help_(_, m):
     await m.reply("Send a file, a direct link or a t.me link.\nSeveral links (one per line) run as a batch.\n/yt URL\n/remotes\n"
                   "/ls remote:folder\n/search remote: word\n/get remote:file\n"
-                  "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/addmega name email password\n/addgdrive name\n/removeremote name\n/tasks\n/cancel ID")
+                  "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/addmega name email password\n/addgdrive name\n/removeremote name\n/tasks\n/pause ID\n/resume ID\n/cancel ID\n/torrents\n/tsearch words")
 
 
-@app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "move", "rename", "delete", "yt", "tasks", "cancel"]))
+@app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "move", "rename", "delete", "yt", "pause", "resume", "torrents", "tsearch", "tasks", "cancel"]))
 async def commands(_, m):
     try:
         text = m.text.translate({0x201C: '"', 0x201D: '"', 0x2018: "'", 0x2019: "'"})
@@ -285,7 +360,7 @@ async def commands(_, m):
         elif cmd == "yt":
             if not a[0].startswith("http"):
                 raise ValueError("Send a web address")
-            await choose(m, ("yt", a[0]))
+            await ytmenu(m, a[0])
         elif cmd == "copy":
             src, dst = a[0], a[1]
             await add(m, f"copy {src}", lambda: rclone("copy", src, dst, status=Status(m, "Copying")))
@@ -305,12 +380,33 @@ async def commands(_, m):
             menu = await m.reply(f"Delete {a[0]}?", reply_markup=Kb(
                 [[Btn("Yes, delete", "del"), Btn("No", "keep")]]))
             deletes[menu.id] = a[0]
+        elif cmd in ("pause", "resume"):
+            t = tasks[int(a[0])]
+            if t["state"] not in ("running", "paused") or not t.get("pids"):
+                raise KeyError
+            for pid in list(t["pids"]):
+                os.kill(pid, signal.SIGSTOP if cmd == "pause" else signal.SIGCONT)
+            t["state"] = "paused" if cmd == "pause" else "running"
+            await m.reply("OK")
+        elif cmd == "torrents":
+            await m.reply("\n".join(f"{i}: {t['state']} - {t['name']}" for i, t in tasks.items()
+                                    if t["name"].startswith("torrent")) or "No torrent tasks")
+        elif cmd == "tsearch":
+            if not (TORRENT and TORZNAB):
+                return await m.reply("Torrent search needs ENABLE_TORRENT=1 and TORZNAB_URL (your own Jackett or Prowlarr link). " + TORRENT_OFF)
+            res = await asyncio.to_thread(torznab, " ".join(a))
+            if not res:
+                return await m.reply("No results")
+            lines = [f"{i + 1}. {r[0][:70]} · {human(r[1])} · seeders {r[2]}" for i, r in enumerate(res)]
+            btns = [Btn(str(i + 1), f"r:{i}") for i in range(len(res))]
+            menu = await m.reply("\n".join(lines), reply_markup=Kb([btns[:4], btns[4:]] if btns[4:] else [btns]))
+            pending[menu.id] = {"res": [r[3] for r in res]}
         elif cmd == "tasks":
             await m.reply("\n".join(f"{i}: {t['state']} - {t['name']}"
                                     for i, t in list(tasks.items())[-20:]) or "No tasks")
         elif cmd == "cancel":
             t = tasks[int(a[0])]
-            if t["state"] == "running":
+            if t["state"] in ("running", "paused"):
                 t["job"].cancel()
             elif t["state"] == "queued":
                 t["state"] = "cancelled"
@@ -363,6 +459,13 @@ async def accounts(_, m):
 
 @app.on_message(mine & (filters.media | filters.text))
 async def incoming(_, m):
+    doc = m.document
+    if doc and (doc.file_name or "").lower().endswith(".torrent"):
+        return await choose(m, ("torrentmsg", m)) if TORRENT else await m.reply(TORRENT_OFF)
+    if m.text and m.text.startswith("magnet:"):
+        return await choose(m, ("torrent", m.text.strip())) if TORRENT else await m.reply(TORRENT_OFF)
+    if m.text and urllib.parse.urlparse(m.text.strip()).hostname in SITES and " " not in m.text.strip():
+        return await ytmenu(m, m.text.strip())
     if m.text and m.chat.id in waiting and "code=" in m.text:
         name = waiting.pop(m.chat.id)
         code = urllib.parse.parse_qs(urllib.parse.urlparse(m.text.strip()).query).get("code", [""])[0]
@@ -407,6 +510,21 @@ async def picked(_, q):
             return await q.message.edit("Nothing deleted")
         await q.message.edit(f"Deleting {path}")
         return await add(q.message, f"delete {path}", lambda: run("rclone", "deletefile", "--", path))
+    if q.data.startswith("q:"):
+        st = pending.pop(q.message.id, None)
+        if not st or "yt" not in st:
+            return await q.answer("Expired. Send it again", show_alert=True)
+        h = q.data[2:]
+        args = (["-x", "--audio-format", "mp3"] if h == "mp3" else ["-f", "bv*+ba/b"] if h == "best"
+                else ["-f", f"bv*[height<={h}]+ba/b[height<={h}]"])
+        await q.message.edit("Quality: " + ("MP3" if h == "mp3" else h if h == "best" else h + "p"))
+        return await choose(q.message, ("yt", st["yt"], args))
+    if q.data.startswith("r:"):
+        st = pending.pop(q.message.id, None)
+        if not st or "res" not in st:
+            return await q.answer("Expired. Search again", show_alert=True)
+        await q.message.edit("Chosen result " + str(int(q.data[2:]) + 1))
+        return await choose(q.message, ("torrent", st["res"][int(q.data[2:])]))
     if q.data == "cancel":
         pending.pop(q.message.id, None)
         return await q.message.edit("Cancelled")
