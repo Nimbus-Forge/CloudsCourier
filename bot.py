@@ -1,4 +1,4 @@
-import asyncio, datetime, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
+import asyncio, datetime, time, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -51,6 +51,64 @@ def split(path):
     return path[:-len(name)], name
 
 
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.1f} {u}"
+        n /= 1024
+
+
+def progress_text(st):
+    done, total = st.get("bytes", 0), st["totalBytes"]
+    eta = st.get("eta")
+    return (f"{done * 100 // total}% · {human(done)} / {human(total)}\n{human(st.get('speed', 0))}/s"
+            + (f" · ETA {int(eta)}s" if eta else "")
+            + f"\nFiles {st.get('transfers', 0)}/{st.get('totalTransfers', 0)}")
+
+
+class Status:
+    """One message that is edited with progress, at most every 3 seconds."""
+    def __init__(self, msg, title):
+        self.msg, self.title, self.sent, self.m = msg, title, 0, None
+
+    async def set(self, text, force=False):
+        if not force and time.time() - self.sent < 3:
+            return
+        self.sent = time.time()
+        try:
+            if self.m:
+                await self.m.edit(f"{self.title}\n{text}")
+            else:
+                self.m = await self.msg.reply(f"{self.title}\n{text}")
+        except Exception:
+            pass
+
+
+async def rclone(sub, *paths, status=None):
+    p = await asyncio.create_subprocess_exec(
+        "rclone", sub, "--use-json-log", "--stats", "3s", "--", *paths,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    errors = []
+    try:
+        async for line in p.stderr:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                errors.append(line.decode(errors="replace"))
+                continue
+            st = o.get("stats")
+            if st and status and st.get("totalBytes"):
+                await status.set(progress_text(st))
+            elif o.get("level") in ("error", "critical"):
+                errors.append(o.get("msg", ""))
+        await p.wait()
+    finally:
+        if p.returncode is None:
+            p.kill()
+    if p.returncode:
+        raise RuntimeError("\n".join(errors)[-800:] or "rclone failed")
+
+
 async def backup():
     if not PASS:
         return "Not backed up: add the CONF_PASS secret"
@@ -83,39 +141,56 @@ def exchange(code):
                        "refresh_token": t["refresh_token"], "expiry": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
 
 
-async def fetch(source, folder):
+async def fetch(source, folder, status):
     kind, value = source
     if kind == "url":
+        await status.set("Downloading...", True)
         await run("aria2c", "-x8", "-d", folder, "--", value)
+    elif kind == "urls":
+        for i, u in enumerate(value, 1):
+            await status.set(f"Downloading link {i} of {len(value)}", True)
+            await run("aria2c", "-x8", "-d", folder, "--", u)
     elif kind == "yt":
+        await status.set("Downloading video...", True)
         await run("yt-dlp", "-o", f"{folder}/%(title).100s.%(ext)s", "--", value)
     elif kind == "cloud":
-        await run("rclone", "copy", "--", value, folder)
+        info = json.loads(await run("rclone", "lsjson", "--stat", "--", value))
+        target = folder
+        if info.get("IsDir"):
+            target = os.path.join(folder, re.split(r"[:/]", value.rstrip("/"))[-1] or "root")
+        await rclone("copy", value, target, status=status)
     else:  # a Telegram message
-        await app.download_media(value, file_name=folder + "/")
+        async def prog(c, t):
+            await status.set(f"Downloading from Telegram: {c * 100 // t}%")
+        await app.download_media(value, file_name=folder + "/", progress=prog)
 
 
-async def deliver(folder, dest):
-    files = [os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs]
+async def deliver(folder, dest, status):
+    files = sorted(os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs)
     if not files:
         raise RuntimeError("Nothing was downloaded")
     if dest != "tg":
-        await run("rclone", "copy", folder, dest)
+        await rclone("copy", folder, dest, status=status)
         return
-    for path in files:
+    for i, path in enumerate(files, 1):
         if os.path.getsize(path) > 2_000_000_000:
             raise RuntimeError(f"Over 2 GB: {os.path.basename(path)}")
-        await app.send_document(DUMP, path)
+        rel = os.path.relpath(path, folder)
+
+        async def prog(c, t, i=i, rel=rel):
+            await status.set(f"Uploading {i}/{len(files)}: {rel}\n{c * 100 // t}%")
+        await app.send_document(DUMP, path, caption=rel if os.sep in rel else None, progress=prog)
 
 
 async def transfer(source, dests, msg):
     folder = tempfile.mkdtemp()
     try:
-        await fetch(source, folder)
+        status = Status(msg, "Transfer")
+        await fetch(source, folder, status)
         results = []
         for d in dests:
             try:
-                await deliver(folder, d)
+                await deliver(folder, d, status)
                 results.append(f"✅ {'Telegram' if d == 'tg' else d}")
             except Exception as e:
                 results.append(f"❌ {'Telegram' if d == 'tg' else d}: {str(e)[-150:]}")
@@ -156,7 +231,7 @@ async def add(msg, name, make):
 def dest_kb(st):
     rows = [[Btn(("✅ " if d in st["sel"] else "⬜ ") + ("Telegram" if d == "tg" else d), d)]
             for d in st["opts"]]
-    return Kb(rows + [[Btn("▶ Start", "go")]])
+    return Kb(rows + [[Btn("▶ Start", "go"), Btn("✖ Cancel", "cancel")]])
 
 
 async def choose(msg, source):
@@ -169,7 +244,7 @@ async def choose(msg, source):
 
 @app.on_message(mine & filters.command(["start", "help"]))
 async def help_(_, m):
-    await m.reply("Send a file, a direct link or a t.me link.\n/yt URL\n/remotes\n"
+    await m.reply("Send a file, a direct link or a t.me link.\nSeveral links (one per line) run as a batch.\n/yt URL\n/remotes\n"
                   "/ls remote:folder\n/search remote: word\n/get remote:file\n"
                   "/copy source:path dest:path\n/move remote:file remote:folder\n/rename remote:file newname\n/delete remote:file\n/addmega name email password\n/addgdrive name\n/removeremote name\n/tasks\n/cancel ID")
 
@@ -193,7 +268,7 @@ async def commands(_, m):
             await choose(m, ("yt", a[0]))
         elif cmd == "copy":
             src, dst = a[0], a[1]
-            await add(m, f"copy {src}", lambda: run("rclone", "copy", "--", src, dst))
+            await add(m, f"copy {src}", lambda: rclone("copy", src, dst, status=Status(m, "Copying")))
         elif cmd == "move":
             src, folder = a[0], a[1]
             name = split(src)[1]
@@ -296,6 +371,9 @@ async def incoming(_, m):
         if src.has_protected_content or src.chat.has_protected_content:
             return await m.reply("That content is protected from saving")
         return await choose(m, ("msg", src))
+    links = [x.strip() for x in m.text.splitlines() if x.strip().startswith(("http://", "https://"))]
+    if len(links) > 1:
+        return await choose(m, ("urls", links[:20]))
     if m.text.startswith(("http://", "https://")):
         return await choose(m, ("url", m.text.strip()))
     await m.reply("See /help")
@@ -309,6 +387,9 @@ async def picked(_, q):
             return await q.message.edit("Nothing deleted")
         await q.message.edit(f"Deleting {path}")
         return await add(q.message, f"delete {path}", lambda: run("rclone", "deletefile", "--", path))
+    if q.data == "cancel":
+        pending.pop(q.message.id, None)
+        return await q.message.edit("Cancelled")
     st = pending.get(q.message.id)
     if not st:
         return await q.answer("Expired. Send it again", show_alert=True)
