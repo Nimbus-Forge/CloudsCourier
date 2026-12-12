@@ -65,6 +65,13 @@ def split(path):
     return path[:-len(name)], name
 
 
+def jparse(out):
+    """Read JSON from command output that may start with warning lines."""
+    if "{" not in out:
+        raise RuntimeError(out.strip()[-400:] or "No data returned")
+    return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+
+
 def human(n):
     for u in ("B", "KB", "MB", "GB"):
         if n < 1024 or u == "GB":
@@ -218,7 +225,7 @@ async def fetch(source, folder, status):
             if tdir:
                 shutil.rmtree(tdir, ignore_errors=True)
     elif kind == "cloud":
-        info = json.loads(await run("rclone", "lsjson", "--stat", "--", value))
+        info = jparse(await run("rclone", "lsjson", "--stat", "--", value))
         target = folder
         if info.get("IsDir"):
             target = os.path.join(folder, re.split(r"[:/]", value.rstrip("/"))[-1] or "root")
@@ -300,7 +307,7 @@ def dest_kb(st):
 
 
 async def ytmenu(m, url):
-    info = json.loads(await run("yt-dlp", "-J", "--no-playlist", "--", url))
+    info = jparse(await run("yt-dlp", "-J", "--no-playlist", "--", url))
     hs = sorted({f["height"] for f in info.get("formats", [])
                  if f.get("height") and f.get("vcodec") != "none"}, reverse=True)[:5]
     rows = [[Btn(f"{h}p", f"q:{h}")] for h in hs] + [[Btn("Best", "q:best"), Btn("🎵 MP3", "q:mp3")]]
