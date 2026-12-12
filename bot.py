@@ -1,4 +1,4 @@
-import asyncio, datetime, time, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
+import asyncio, datetime, shlex, time, itertools, json, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -251,7 +251,16 @@ async def help_(_, m):
 
 @app.on_message(mine & filters.command(["remotes", "ls", "search", "get", "copy", "move", "rename", "delete", "yt", "tasks", "cancel"]))
 async def commands(_, m):
-    cmd, *a = m.command
+    try:
+        text = m.text.translate({0x201C: '"', 0x201D: '"', 0x2018: "'", 0x2019: "'"})
+        cmd, *a = shlex.split(text)
+        cmd = cmd.lstrip("/").split("@")[0].lower()
+    except ValueError:
+        return await m.reply('Check your quotes. Example: /get "gdrive:My Folder"')
+    if cmd in ("get", "ls", "delete") and a:
+        a = [" ".join(a)]  # a path with spaces needs no quotes here
+    elif cmd == "search" and len(a) > 2:
+        a = [a[0], " ".join(a[1:])]
     try:
         if cmd == "remotes":
             await m.reply(await run("rclone", "listremotes") or "None configured")
