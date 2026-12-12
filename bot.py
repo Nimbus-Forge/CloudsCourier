@@ -28,6 +28,18 @@ TORZNAB, TKEY = os.environ.get("TORZNAB_URL"), os.environ.get("TORZNAB_KEY", "")
 TORRENT_OFF = "Torrents are off. Colab restricts them, so turn them on only on your own server (ENABLE_TORRENT=1)."
 SITES = ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "vimeo.com", "www.vimeo.com")
 cur = contextvars.ContextVar("tid")
+COOKIES = os.environ.get("COOKIES_FILE", "/content/cookies.txt")
+CODECS = {"avc1": ("H.264", "^=avc1"), "vp9": ("VP9", "~='^(vp09|vp9)'"), "av01": ("AV1", "^=av01")}
+
+
+def cookie_args():
+    return ["--cookies", COOKIES] if os.path.exists(COOKIES) else []
+
+
+def family(v):
+    v = v or ""
+    return "avc1" if v.startswith(("avc1", "h264")) else "vp9" if v.startswith(("vp09", "vp9")) \
+        else "av01" if v.startswith("av01") else None
 
 ids = itertools.count(1)
 queue = asyncio.Queue()
@@ -134,7 +146,7 @@ async def rclone(sub, *paths, status=None):
 
 async def ytdlp(url, folder, args, status):
     p = await asyncio.create_subprocess_exec(
-        "yt-dlp", "--newline", "--no-playlist", *args, "-o", f"{folder}/%(title).100s.%(ext)s", "--", url,
+        "yt-dlp", "--newline", "--no-playlist", *cookie_args(), *args, "-o", f"{folder}/%(title).100s.%(ext)s", "--", url,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     track(p)
     out = []
@@ -307,13 +319,34 @@ def dest_kb(st):
 
 
 async def ytmenu(m, url):
-    info = jparse(await run("yt-dlp", "-J", "--no-playlist", "--", url))
-    hs = sorted({f["height"] for f in info.get("formats", [])
-                 if f.get("height") and f.get("vcodec") != "none"}, reverse=True)[:5]
+    await m.reply("Checking the link...")
+    try:
+        out = await asyncio.wait_for(run("yt-dlp", "-J", "--no-playlist", "--socket-timeout", "20",
+                                         "--retries", "2", *cookie_args(), "--", url), 90)
+    except asyncio.TimeoutError:
+        return await m.reply("Timed out after 90 seconds. The site may be blocking Colab. "
+                             "Try the full post address, or add a cookies.txt file")
+    info = jparse(out)
+    fmts = [(f["height"], family(f.get("vcodec"))) for f in info.get("formats", [])
+            if f.get("height") and f.get("vcodec") != "none"]
+    hs = sorted({h for h, _ in fmts}, reverse=True)[:5]
     rows = [[Btn(f"{h}p", f"q:{h}")] for h in hs] + [[Btn("Best", "q:best"), Btn("🎵 MP3", "q:mp3")]]
-    menu = await m.reply(f"{str(info.get('title', 'Video'))[:80]}\nPick a quality:",
-                         reply_markup=Kb(rows), quote=True)
-    pending[menu.id] = {"yt": url}
+    menu = await m.reply(f"{str(info.get('title', 'Video'))[:80]}\nStep 1: pick a resolution", reply_markup=Kb(rows), quote=True)
+    pending[menu.id] = {"yt": url, "fmts": fmts}
+
+
+def container_kb(codec):
+    exts = ["mp4", "mkv"] + (["webm"] if codec in ("vp9", "av01", "any") else [])
+    return Kb([[Btn(e.upper(), f"m:{e}") for e in exts]])
+
+
+def yt_args(st):
+    h, codec, ext = st["h"], st["codec"], st["ext"]
+    hf = "" if h == "best" else f"[height<={h}]"
+    cf = "" if codec == "any" else f"[vcodec{CODECS[codec][1]}]"
+    video = f"bv*{hf}{cf}"
+    fmt = (f"{video}+ba[ext=m4a]/" if ext == "mp4" else "") + f"{video}+ba/b{hf}"
+    return ["-f", fmt, "--merge-output-format", ext]
 
 
 async def choose(msg, source):
@@ -472,7 +505,10 @@ async def incoming(_, m):
     if m.text and m.text.startswith("magnet:"):
         return await choose(m, ("torrent", m.text.strip())) if TORRENT else await m.reply(TORRENT_OFF)
     if m.text and urllib.parse.urlparse(m.text.strip()).hostname in SITES and " " not in m.text.strip():
-        return await ytmenu(m, m.text.strip())
+        try:
+            return await ytmenu(m, m.text.strip())
+        except Exception as e:
+            return await m.reply(f"Error: {str(e)[-400:]}")
     if m.text and m.chat.id in waiting and "code=" in m.text:
         name = waiting.pop(m.chat.id)
         code = urllib.parse.parse_qs(urllib.parse.urlparse(m.text.strip()).query).get("code", [""])[0]
@@ -517,15 +553,34 @@ async def picked(_, q):
             return await q.message.edit("Nothing deleted")
         await q.message.edit(f"Deleting {path}")
         return await add(q.message, f"delete {path}", lambda: run("rclone", "deletefile", "--", path))
-    if q.data.startswith("q:"):
-        st = pending.pop(q.message.id, None)
+    if q.data[:2] in ("q:", "c:", "m:"):
+        st = pending.get(q.message.id)
         if not st or "yt" not in st:
             return await q.answer("Expired. Send it again", show_alert=True)
-        h = q.data[2:]
-        args = (["-x", "--audio-format", "mp3"] if h == "mp3" else ["-f", "bv*+ba/b"] if h == "best"
-                else ["-f", f"bv*[height<={h}]+ba/b[height<={h}]"])
-        await q.message.edit("Quality: " + ("MP3" if h == "mp3" else h if h == "best" else h + "p"))
-        return await choose(q.message, ("yt", st["yt"], args))
+        kind, val = q.data[0], q.data[2:]
+        if kind == "q" and val == "mp3":
+            pending.pop(q.message.id)
+            await q.message.edit("Quality: MP3")
+            return await choose(q.message, ("yt", st["yt"], ["-x", "--audio-format", "mp3"]))
+        if kind == "q":
+            st["h"] = val
+            top = max((h for h, _ in st["fmts"] if val == "best" or h <= int(val)), default=0)
+            codecs = sorted({c for h, c in st["fmts"] if h == top and c})
+            if not codecs:
+                st["codec"] = "any"
+                return await q.message.edit("Step 3: pick a container", reply_markup=container_kb("any"))
+            rows = [[Btn(CODECS[c][0], f"c:{c}")] for c in codecs] + [[Btn("Any", "c:any")]]
+            return await q.message.edit("Step 2: pick a codec\nH.264 plays everywhere. VP9 and AV1 are smaller.",
+                                        reply_markup=Kb(rows))
+        if kind == "c":
+            st["codec"] = val
+            return await q.message.edit("Step 3: pick a container\nMP4 plays inside Telegram.",
+                                        reply_markup=container_kb(val))
+        st["ext"] = val
+        pending.pop(q.message.id)
+        await q.message.edit(f"Video: {st['h'] if st['h'] == 'best' else st['h'] + 'p'}, "
+                             f"{CODECS[st['codec']][0] if st['codec'] != 'any' else 'any codec'}, {val}")
+        return await choose(q.message, ("yt", st["yt"], yt_args(st)))
     if q.data.startswith("r:"):
         st = pending.pop(q.message.id, None)
         if not st or "res" not in st:
