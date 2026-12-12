@@ -108,11 +108,20 @@ async def deliver(folder, dest):
         await app.send_document(DUMP, path)
 
 
-async def transfer(source, dest):
+async def transfer(source, dests, msg):
     folder = tempfile.mkdtemp()
     try:
         await fetch(source, folder)
-        await deliver(folder, dest)
+        results = []
+        for d in dests:
+            try:
+                await deliver(folder, d)
+                results.append(f"✅ {'Telegram' if d == 'tg' else d}")
+            except Exception as e:
+                results.append(f"❌ {'Telegram' if d == 'tg' else d}: {str(e)[-150:]}")
+        await msg.reply("\n".join(results))
+        if not any(r.startswith("✅") for r in results):
+            raise RuntimeError("All destinations failed")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -144,11 +153,18 @@ async def add(msg, name, make):
     await msg.reply(f"Task {tid} queued. /cancel {tid} to stop")
 
 
+def dest_kb(st):
+    rows = [[Btn(("✅ " if d in st["sel"] else "⬜ ") + ("Telegram" if d == "tg" else d), d)]
+            for d in st["opts"]]
+    return Kb(rows + [[Btn("▶ Start", "go")]])
+
+
 async def choose(msg, source):
     remotes = (await run("rclone", "listremotes")).split()
-    rows = [[Btn("Telegram", "tg")]] + [[Btn(r, r)] for r in remotes]
-    menu = await msg.reply("Send to:", reply_markup=Kb(rows), quote=True)
-    pending[menu.id] = source
+    st = {"src": source, "opts": ["tg"] + remotes, "sel": set()}
+    menu = await msg.reply("Tick one or more destinations, then press Start:",
+                           reply_markup=dest_kb(st), quote=True)
+    pending[menu.id] = st
 
 
 @app.on_message(mine & filters.command(["start", "help"]))
@@ -293,11 +309,20 @@ async def picked(_, q):
             return await q.message.edit("Nothing deleted")
         await q.message.edit(f"Deleting {path}")
         return await add(q.message, f"delete {path}", lambda: run("rclone", "deletefile", "--", path))
-    source = pending.pop(q.message.id, None)
-    if not source:
-        return await q.answer("Expired. Send it again")
-    await q.message.edit(f"Destination: {q.data}")
-    await add(q.message, f"{source[0]} -> {q.data}", lambda: transfer(source, q.data))
+    st = pending.get(q.message.id)
+    if not st:
+        return await q.answer("Expired. Send it again", show_alert=True)
+    if q.data == "go":
+        if not st["sel"]:
+            return await q.answer("Pick at least one", show_alert=True)
+        pending.pop(q.message.id)
+        dests = [d for d in st["opts"] if d in st["sel"]]
+        await q.message.edit("Destinations: " + ", ".join("Telegram" if d == "tg" else d for d in dests))
+        return await add(q.message, f"{st['src'][0]} -> {len(dests)} destination(s)",
+                         lambda: transfer(st["src"], dests, q.message))
+    st["sel"] ^= {q.data}
+    await q.message.edit_reply_markup(dest_kb(st))
+    await q.answer()
 
 
 async def main():
