@@ -262,6 +262,17 @@ async def commands(_, m):
     elif cmd == "search" and len(a) > 2:
         a = [a[0], " ".join(a[1:])]
     try:
+        if cmd in ("copy", "move") and len(a) > 2:  # unquoted paths with spaces
+            remotes = (await run("rclone", "listremotes")).split()
+            paths = []
+            for t in a:
+                if not paths or any(t.startswith(r) for r in remotes):
+                    paths.append(t)
+                else:
+                    paths[-1] += " " + t
+            if len(paths) != 2:
+                return await m.reply('Could not tell the paths apart. Use quotes: /copy "gdrive:My Folder" mega1:')
+            a = paths
         if cmd == "remotes":
             await m.reply(await run("rclone", "listremotes") or "None configured")
         elif cmd == "ls":
