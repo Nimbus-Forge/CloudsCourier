@@ -6,14 +6,14 @@
 
 - ✅ 1. Telegram to cloud
 - ✅ 2. Cloud to Telegram
-- 🟡 3. Cloud to cloud
+- ✅ 3. Cloud to cloud
 - 🟡 4. Telegram to Telegram
-- 🟡 5. Google Drive
-- ⬜ 6. MEGA
-- 🟡 7. Multiple providers
-- 🟡 8. Multiple accounts
+- ✅ 5. Google Drive
+- ✅ 6. MEGA
+- ✅ 7. Multiple providers
+- ✅ 8. Multiple accounts
 - 🟡 9. Batch and folder transfer
-- ⬜ 10. Multiple destinations
+- 🟡 10. Multiple destinations
 
 ## Downloads & Torrent
 
@@ -96,7 +96,7 @@
 
 ## Cloud Management
 
-- ⬜ 69. Account management
+- 🟡 69. Account management
 - ⬜ 70. Folder management
 - ⬜ 71. Storage information
 - ⬜ 72. Folder sync
