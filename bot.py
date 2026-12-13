@@ -5,7 +5,7 @@ asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle, utils
 from pyrogram.enums import ParseMode
-from pyrogram.types import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, ReplyKeyboardMarkup
+from pyrogram.types import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 utils.MIN_CHANNEL_ID = -1009999999999  # allow newer channel IDs
 
@@ -38,6 +38,44 @@ logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(m
 log = logging.getLogger("bot")
 log.setLevel(logging.INFO)
 STARTED = time.time()
+STATE_FILE = os.environ.get("STATE_FILE", "/content/state.json" if os.path.isdir("/content") else "state.json")
+DEFAULT_SETTINGS = {"n_start": False, "n_done": True, "n_fail": True, "n_warn": True,
+                    "retries": RETRIES, "conc": MAX_TASKS, "auto_del": False, "bw": ""}
+
+
+def load_state():
+    d = {"names": {}, "emails": {}, "recent": [], "history": [], "stats": {"tasks": 0, "bytes": 0},
+         "last": None, "search_sel": None, "settings": dict(DEFAULT_SETTINGS)}
+    try:
+        saved = json.load(open(STATE_FILE))
+        d.update({k: v for k, v in saved.items() if k != "settings"})
+        d["settings"].update(saved.get("settings", {}))
+    except Exception:
+        pass
+    return d
+
+
+state = load_state()
+_kick = None
+
+
+async def _backup_later():
+    await asyncio.sleep(10)
+    try:
+        await backup()
+    except Exception as e:
+        log.error("state backup failed: %s", str(e)[-150:])
+
+
+def save_state():
+    global _kick
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f)
+    if PASS:
+        if _kick:
+            _kick.cancel()
+        _kick = asyncio.create_task(_backup_later())
+
 COOKIES = os.environ.get("COOKIES_FILE", "/content/cookies.txt")
 CODECS = {"avc1": ("H.264", "^=avc1"), "vp9": ("VP9", "~='^(vp09|vp9)'"), "av01": ("AV1", "^=av01")}
 
@@ -211,7 +249,7 @@ def set_result(text):
 async def rclone(sub, *paths, status=None, flags=()):
     p = await asyncio.create_subprocess_exec(
         "rclone", sub, "--use-json-log", "--stats", "3s", *flags,
-        *(["--bwlimit", BW] if BW else []), "--", *paths,
+        *(["--bwlimit", state["settings"]["bw"] or BW] if (state["settings"]["bw"] or BW) else []), "--", *paths,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     errors = []
     track(p)
@@ -271,26 +309,34 @@ def torznab(q):
     return sorted(out, key=lambda x: -x[2])[:8]
 
 
+BACKUP_DIR = "gdrive:CloudsCourier/"
+
+
 async def backup():
     if not PASS:
         return "Not backed up: add the CONF_PASS secret"
-    await run("openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:CONF_PASS",
-              "-in", CONF, "-out", "/tmp/r.enc")
-    await run("rclone", "copyto", "/tmp/r.enc", BACKUP)
+    for local, name in ((CONF, "rclone.enc"), (STATE_FILE, "state.enc")):
+        if os.path.exists(local):
+            await run("openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:CONF_PASS",
+                      "-in", local, "-out", "/tmp/b.enc")
+            await run("rclone", "copyto", "/tmp/b.enc", BACKUP_DIR + name)
     return "Backup saved (encrypted)"
 
 
 async def restore():
     if not PASS:
         return
-    try:
-        await run("rclone", "copyto", BACKUP, "/tmp/r.enc")
-        await run("openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:CONF_PASS",
-                  "-in", "/tmp/r.enc", "-out", "/tmp/r.conf")
-        shutil.copy("/tmp/r.conf", CONF)
-        print("Accounts restored from backup")
-    except Exception as e:
-        print("No backup restored:", str(e)[-200:])
+    for local, name in ((CONF, "rclone.enc"), (STATE_FILE, "state.enc")):
+        try:
+            await run("rclone", "copyto", BACKUP_DIR + name, "/tmp/r.enc")
+            await run("openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:CONF_PASS",
+                      "-in", "/tmp/r.enc", "-out", "/tmp/r.dec")
+            shutil.copy("/tmp/r.dec", local)
+            print("Restored", name)
+        except Exception as e:
+            print("No backup restored for", name, str(e)[-100:])
+    state.clear()
+    state.update(load_state())
 
 
 def exchange(code):
@@ -299,8 +345,17 @@ def exchange(code):
     with urllib.request.urlopen("https://oauth2.googleapis.com/token", data, timeout=30) as r:
         t = json.load(r)
     exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=t["expires_in"])
-    return json.dumps({"access_token": t["access_token"], "token_type": "Bearer",
-                       "refresh_token": t["refresh_token"], "expiry": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    token = json.dumps({"access_token": t["access_token"], "token_type": "Bearer",
+                        "refresh_token": t["refresh_token"], "expiry": exp.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    email = ""
+    try:
+        req = urllib.request.Request("https://www.googleapis.com/oauth2/v3/userinfo",
+                                     headers={"Authorization": "Bearer " + t["access_token"]})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            email = json.load(r).get("email", "")
+    except Exception:
+        pass
+    return token, email
 
 
 async def fetch(source, folder, status):
@@ -347,10 +402,6 @@ AUD = (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac")
 
 def files_in(folder):
     return sorted(os.path.join(r, f) for r, _, fs in os.walk(folder) for f in fs)
-
-
-def label(d):
-    return "Telegram" if d == "tg" else d
 
 
 async def process(folder, ops, status):
@@ -419,11 +470,12 @@ async def deliver(folder, dest, status, ops):
     files = files_in(folder)
     if not files:
         raise RuntimeError("Nothing was downloaded")
-    if dest != "tg":
+    if dest not in ("tg", "me"):
         await rclone("copy", folder, dest, status=status)
         await rclone("check", folder, dest, flags=("--size-only", "--one-way"))
         return " · verified"
     tmp = tempfile.mkdtemp()
+    target = DUMP if dest == "tg" else OWNER
     try:
         for i, path in enumerate(files, 1):
             if os.path.getsize(path) > 2_000_000_000:
@@ -435,50 +487,78 @@ async def deliver(folder, dest, status, ops):
                 await status.set(f"⬆️ <b>Uploading</b> {i} of {len(files)}\n<code>{esc(rel)}</code>\n{bar(c * 100 // t)} {c * 100 // t}%")
             if path.lower().endswith(".mp4"):
                 dur, w, h = await probe(path)
-                await app.send_video(DUMP, path, caption=caption, duration=dur, width=w, height=h,
+                await app.send_video(target, path, caption=caption, duration=dur, width=w, height=h,
                                      thumb=await thumb(path, tmp), supports_streaming=True, progress=prog)
             else:
-                await app.send_document(DUMP, path, caption=caption, progress=prog)
+                await app.send_document(target, path, caption=caption, progress=prog)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return ""
 
 
+def dur(s):
+    s = int(s)
+    return f"{s // 3600}h {s % 3600 // 60}m" if s >= 3600 else f"{s // 60}m {s % 60}s" if s >= 60 else f"{s}s"
+
+
 async def transfer(source, dests, msg, ops):
     folder = tempfile.mkdtemp()
+    t0 = time.time()
     try:
         status = Status(msg, "Transfer")
         await fetch(source, folder, status)
+        t1 = time.time()
         await process(folder, ops, status)
-        results, all_ok = [], True
+        t2 = time.time()
+        files = files_in(folder)
+        size = sum(os.path.getsize(f) for f in files)
+        tk = tasks.get(cur.get(None))
+        if tk is not None:
+            tk["bytes"] = size
+        rows, all_ok = [], True
         for d in dests:
+            s0 = time.time()
             try:
-                results.append(f"✅ <b>{label(d)}</b>{await deliver(folder, d, status, ops)}")
+                extra = await deliver(folder, d, status, ops)
+                rows.append(f"✅ <b>{esc(label(d))}</b> · {dur(time.time() - s0)}{extra}")
             except Exception as e:
                 all_ok = False
-                results.append(f"❌ <b>{label(d)}</b> · {friendly(e)}")
+                rows.append(f"❌ <b>{esc(label(d))}</b> · {friendly(e)}")
+        t3 = time.time()
         if ops["del"] and source[0] == "cloud":
             if not all_ok:
-                results.append("ℹ️ Source kept because a destination failed")
+                rows.append("ℹ️ Source kept because a destination failed")
             else:
                 try:
                     info = jparse(await run("rclone", "lsjson", "--stat", "--", source[1]))
                     if info.get("IsDir"):
-                        results.append("ℹ️ Source kept (folders are never auto-deleted)")
+                        rows.append("ℹ️ Source kept (folders are never auto-deleted)")
                     else:
                         await run("rclone", "deletefile", "--", source[1])
-                        results.append("🗑 Source deleted")
+                        rows.append("🗑 Source deleted")
                 except Exception as e:
-                    results.append(f"ℹ️ Source not deleted · {friendly(e)}")
-        set_result("📦 <b>Delivery</b>\n" + "\n".join(results))
-        if not any(r.startswith("✅") for r in results):
+                    rows.append(f"ℹ️ Source not deleted · {friendly(e)}")
+        steps = [n for k, n in (("ex", "Extract"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split")) if ops[k]]
+        total = max(t3 - t0, 0.001)
+        hm = lambda x: time.strftime("%H:%M", time.localtime(x))
+        report = [f"📥 <b>From</b> {esc(describe(source))}", *rows] + (["🛠 " + ", ".join(steps)] if steps else []) + [
+            f"📦 {len(files)} file(s) · {human(size)}",
+            f"⏱ {dur(total)} · get {dur(t1 - t0)} · process {dur(t2 - t1)} · deliver {dur(t3 - t2)}",
+            f"⚡ {human(size / total)}/s average · {hm(t0)} → {hm(t3)}"]
+        set_result("\n".join(report))
+        if not any(r.startswith("✅") for r in rows):
             raise RuntimeError("All destinations failed")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-STATE = {"queued": "Queued", "running": "Running", "paused": "Paused", "done": "Finished",
+STATE = {"queued": "Queued", "running": "Running", "paused": "Paused", "done": "Completed",
          "failed": "Failed", "cancelled": "Cancelled"}
+gate = asyncio.Lock()
+
+
+def busy():
+    return sum(1 for x in tasks.values() if x["state"] in ("running", "paused"))
 
 
 def card_text(i, t, body=None):
@@ -487,9 +567,26 @@ def card_text(i, t, body=None):
         parts.append(body)
     if t.get("result"):
         parts.append(t["result"])
+    elif t.get("ended") and t.get("started"):
+        parts.append(f"⏱ {dur(t['ended'] - t['started'])}")
     if t.get("error") and t["state"] == "failed":
         parts.append("⚠️ " + friendly(t["error"]))
     return "\n\n".join(parts)
+
+
+def details_text(i, t):
+    m, hm = t.get("meta", {}), (lambda x: time.strftime("%H:%M:%S", time.localtime(x)))
+    lines = [f"📄 <b>Task {i} details</b>", f"Type: {esc(m.get('type', 'task'))}", f"From: {esc(m.get('source', '-'))}",
+             f"To: {esc(m.get('dest', '-'))}", f"Created: {esc(t['time'])}", f"State: {STATE[t['state']]}"]
+    if t.get("started"):
+        lines.append(f"Started: {hm(t['started'])}")
+    if t.get("ended"):
+        lines.append(f"Finished: {hm(t['ended'])} ({dur(t['ended'] - t['started'])})")
+    if t.get("bytes"):
+        lines.append(f"Size: {human(t['bytes'])}")
+    if t.get("error"):
+        lines.append("Error: <code>" + esc(t["error"][-150:]) + "</code>")
+    return "\n".join(lines)
 
 
 async def refresh(tid, body=None):
@@ -503,18 +600,23 @@ async def refresh(tid, body=None):
 
 async def worker():
     while True:
-        tid, make, msg = await queue.get()
-        t = tasks.get(tid)
-        if not t:
-            continue
-        if t["state"] == "cancelled":
-            await refresh(tid)
-            continue
-        t["state"] = "running"
+        async with gate:
+            while busy() >= state["settings"]["conc"]:
+                await asyncio.sleep(1)
+            tid, make, msg = await queue.get()
+            t = tasks.get(tid)
+            if not t or t["state"] == "cancelled":
+                if t:
+                    await refresh(tid)
+                continue
+            t["state"], t["started"] = "running", time.time()
         log.info("task %s started: %s", tid, t["name"])
         await refresh(tid, "<i>Starting…</i>")
+        if state["settings"]["n_start"]:
+            await msg.reply(f"▶️ <b>Started</b> · <code>{esc(t['name'][:60])}</code>")
         cur.set(tid)
-        for attempt in range(RETRIES + 1):
+        retries = state["settings"]["retries"]
+        for attempt in range(retries + 1):
             t["job"] = asyncio.create_task(make())
             try:
                 await t["job"]
@@ -526,20 +628,27 @@ async def worker():
             except Exception as e:
                 t["state"], t["error"] = "failed", str(e)[-300:]
                 log.error("task %s failed: %s", tid, str(e)[-300:])
-                if attempt < RETRIES:
-                    await refresh(tid, f"⚠️ Failed, trying again ({attempt + 1}/{RETRIES})")
+                if attempt < retries:
+                    await refresh(tid, f"⚠️ Failed, trying again ({attempt + 1}/{retries})")
                     await asyncio.sleep(5)
                     t["state"] = "running"
+        t["ended"] = time.time()
         log.info("task %s %s", tid, t["state"])
+        state["history"] = (state["history"] + [{"id": tid, "name": t["name"][:80], "state": t["state"],
+                                                 "at": time.strftime("%d %b %H:%M"), "dur": int(t["ended"] - t["started"])}])[-50:]
+        state["stats"]["tasks"] += 1
+        state["stats"]["bytes"] += t.get("bytes", 0)
+        save_state()
         await refresh(tid)
-        if t["state"] in ("done", "failed"):
+        key = {"done": "n_done", "failed": "n_fail"}.get(t["state"])
+        if key and state["settings"][key]:
             await msg.reply(f"{ICON[t['state']]} <b>{STATE[t['state']]}</b> · <code>{esc(t['name'][:60])}</code>")
 
 
-async def add(msg, name, make, card=None):
+async def add(msg, name, make, card=None, meta=None):
     tid = next(ids)
     t = tasks[tid] = {"name": name, "state": "queued", "job": None, "make": make, "msg": msg,
-                      "time": time.strftime("%d %b %H:%M")}
+                      "time": time.strftime("%d %b %H:%M"), "meta": meta or {}}
     text, kb = card_text(tid, t, "<i>Waiting in line…</i>"), task_kb(tid, t)
     t["card"] = await card.edit(text, reply_markup=kb) if card else await msg.reply(text, reply_markup=kb)
     await queue.put((tid, make, msg))
@@ -607,27 +716,224 @@ def yt_args(st):
     return ["-f", fmt, "--merge-output-format", ext]
 
 
-async def choose(msg, source, preset=None):
-    remotes = (await run("rclone", "listremotes")).split()
-    st = {"src": source, "opts": ["tg"] + remotes, "sel": set(), "ops": new_ops(**(preset or {}))}
-    menu = await msg.reply(f"📤 <b>Send</b>\n{esc(describe(source))}\n{DIV}\n<i>Pick one or more destinations:</i>",
-                           reply_markup=dest_kb(st), quote=True)
-    pending[menu.id] = st
-
-
-paths = {}
-ask = {}
+paths, ask, waiting_names, RES, LAST = {}, {}, {}, {}, {}
 GREET = {"name": "there"}
 ICON = {"queued": "⏳", "running": "🟢", "paused": "⏸", "done": "✅", "failed": "❌", "cancelled": "🚫"}
 SHORT = {"🏠 Menu": "home", "☁️ Clouds": "clouds", "🔎 Search": "search", "📋 Tasks": "tasks"}
-HELP = ("❓ <b>Help</b>\n" + DIV + "\n"
-        "📥 Send a file, a link or a t.me link, then pick where it goes.\n"
-        "📚 Several links, one per line, run as a batch.\n\n"
-        "🔎 <b>Search</b> <code>report ext:pdf min:10m</code>\n"
-        "📁 Paths with spaces need no quotes: <code>/copy gdrive:My Folder mega1:</code>\n\n"
-        "<b>Commands</b>\n/menu /status /tasks /logs\n/ls /get /copy /move /rename /delete /mkdir\n"
-        "/link /dupes /sync /search /yt\n/pause /resume /cancel /retry\n/addmega /addgdrive /removeremote /remotes")
-HOME_ROW = [Btn("🏠 Home", "~h:home")]
+PROV = {"drive": "Google Drive", "mega": "MEGA"}
+CYCLES = {"retries": [0, 1, 2, 3], "conc": [1, 2, 3, 4], "bw": ["", "2M", "5M", "10M", "20M"]}
+STORAGE = {"data": {}, "at": 0}
+HELP = ("❓ <b>Help</b>\n\n"
+        "Send a file, a link or a t.me link, then pick where it goes. Several links, one per line, run as a batch.\n\n"
+        "Search tips: <code>report ext:pdf min:10m max:2g</code>\n"
+        "Paths with spaces need no quotes: <code>/copy gdrive:My Folder mega1:</code>\n\n"
+        "<b>Commands</b>\n/menu /search /tasks /status /help\n/ls /get /copy /move /rename /delete /mkdir\n"
+        "/link /dupes /sync /yt /pause /resume /cancel /retry /logs\n/addmega /addgdrive /removeremote")
+
+
+def acct(r):
+    return state["names"].get(r) or r.rstrip(":")
+
+
+def label(d):
+    return "Dump channel" if d == "tg" else "This chat" if d == "me" else acct(d)
+
+
+def nav(back=None):
+    return ([Btn("⬅ Back", back)] if back else []) + [Btn("🏠 Menu", "~h:home")]
+
+
+def counts():
+    c = {k: 0 for k in STATE}
+    for t in tasks.values():
+        c[t["state"]] += 1
+    return c
+
+
+def home_kb(active=0):
+    return Kb([[Btn("📤 File Transfer", "~h:transfer"), Btn("📥 Downloads", "~h:downloads")],
+               [Btn("🔎 Search Files", "~h:search"), Btn("☁️ Cloud Storage", "~h:clouds")],
+               [Btn("📋 My Tasks" + (f" ({active})" if active else ""), "~h:tasks"), Btn("🧲 Torrents", "~h:torrents")],
+               [Btn("🗂 File Manager", "~h:files"), Btn("⚙️ Settings", "~h:settings")],
+               [Btn("⬆️ Upload", "~h:upload"), Btn("🕘 History", "~h:history"),
+                Btn("🔔 Alerts", "~h:notify"), Btn("❓ Help", "~h:help")]])
+
+
+async def remote_types():
+    out = await run("rclone", "listremotes", "--long")
+    return {p[0]: (p[1] if len(p) > 1 else "") for p in (l.split() for l in out.splitlines()) if p}
+
+
+async def storage_info(force=False):
+    if not force and STORAGE["data"] and time.time() - STORAGE["at"] < 300:
+        return STORAGE["data"]
+    remotes = (await run("rclone", "listremotes")).split()
+
+    async def one(r):
+        try:
+            d = jparse(await asyncio.wait_for(run("rclone", "about", "--json", "--", r), 30))
+            return r, (d.get("used") or 0, d.get("total"), d.get("free"))
+        except Exception:
+            return r, None
+    STORAGE["data"] = dict(await asyncio.gather(*[one(r) for r in remotes]))
+    STORAGE["at"] = time.time()
+    return STORAGE["data"]
+
+
+def storage_line():
+    vals = [v for v in STORAGE["data"].values() if v and v[1]]
+    return f"{sum(v[0] for v in vals) * 100 // sum(v[1] for v in vals)}%" if vals else "…"
+
+
+async def storage_text():
+    lines = []
+    for r, v in (await storage_info()).items():
+        name = esc(acct(r))
+        if not v:
+            lines.append(f"<b>{name}</b> · not available")
+        elif v[1]:
+            p = v[0] * 100 // v[1]
+            lines.append(f"<b>{name}</b>\n{bar(p)} {p}% · {human(v[0])} of {human(v[1])}")
+        else:
+            lines.append(f"<b>{name}</b> · {human(v[0])} used")
+    return "\n".join(lines) or "No clouds connected"
+
+
+async def flash(chat_id, text, secs=4):
+    m = await app.send_message(chat_id, text)
+    await asyncio.sleep(secs)
+    try:
+        await m.delete()
+    except Exception:
+        pass
+
+
+async def screen(name, chat_id):
+    name, _, arg = name.partition(".")
+    c = counts()
+    active = c["running"] + c["paused"]
+    if name == "home":
+        if time.time() - STORAGE["at"] > 300:
+            asyncio.create_task(storage_info())
+        return (f"<b>Clouds Courier</b>\nWelcome back, {esc(GREET['name'])}\n\n"
+                f"Active tasks: <b>{active}</b> · Queued: <b>{c['queued']}</b>\nStorage used: <b>{storage_line()}</b>"), home_kb(active)
+    if name == "transfer":
+        return ("📤 <b>File Transfer</b>\n<i>Choose how to move your files.</i>",
+                Kb([[Btn("Telegram → Cloud", "~h:t_tg"), Btn("Cloud → Telegram", "~h:t_ct")],
+                    [Btn("Cloud → Cloud", "~h:t_cc"), Btn("Telegram → Telegram", "~h:t_tt")],
+                    [Btn("Batch and multiple destinations", "~h:t_batch")], nav()]))
+    texts = {"t_tg": ("Telegram → Cloud", "Send or forward a file here. Then pick the cloud to save it in."),
+             "t_ct": ("Cloud → Telegram", "Open Cloud Storage, tap a file or folder, then choose <b>Send to…</b> and pick Dump channel or This chat."),
+             "t_cc": ("Cloud → Cloud", "Open Cloud Storage, tap a file or folder, then choose <b>Send to…</b> and tick another cloud."),
+             "t_tt": ("Telegram → Telegram", "Not available yet."),
+             "t_batch": ("Batch and multiple destinations", "Send several links in one message, one per line. On the destination screen, tick more than one place.")}
+    if name in texts:
+        rows = [[Btn("☁️ Open Cloud Storage", "~h:clouds")]] if name in ("t_ct", "t_cc") else []
+        return f"📤 <b>{texts[name][0]}</b>\n<i>{texts[name][1]}</i>", Kb(rows + [nav("~h:transfer")])
+    if name == "downloads":
+        return ("📥 <b>Downloads</b>\n<i>Pick a type, or just paste a link in the chat.</i>",
+                Kb([[Btn("🔗 Direct link", "~h:d_link"), Btn("▶️ YouTube", "~h:d_yt")],
+                    [Btn("🌐 Website", "~h:d_web"), Btn("🕘 History", "~h:history")], [Btn("⚙️ Settings", "~h:settings")], nav()]))
+    if name in ("d_link", "d_yt", "d_web"):
+        ask[chat_id] = ("link" if name == "d_link" else "yt", None)
+        what = {"d_link": "a direct file link", "d_yt": "a YouTube link", "d_web": "a link to a page with a video"}[name]
+        return f"📥 <b>Downloads</b>\n<i>Send {what} now.</i>", Kb([nav("~h:downloads")])
+    if name == "search":
+        remotes = (await run("rclone", "listremotes")).split()
+        sel = state["search_sel"]
+        rows = [[Btn(("☑ " if sel is None else "☐ ") + "All clouds", "~s:all")]]
+        rows += [[Btn(("☑ " if sel is None or r in sel else "☐ ") + acct(r), f"~s:t:{r}")] for r in remotes]
+        rows += [[Btn("🕘 " + q[:30], f"~s:r:{i}")] for i, q in enumerate(state["recent"][:3])]
+        return ("🔎 <b>Search Files</b>\n<i>Search in:</i>\n\nTip: add <code>ext:pdf</code> <code>min:10m</code> to filter.",
+                Kb(rows + [[Btn("🔎 Search", "~s:go")], nav()]))
+    if name in ("clouds", "files"):
+        types = await remote_types()
+        if time.time() - STORAGE["at"] > 300:
+            asyncio.create_task(storage_info())
+        rows = []
+        for r in types:
+            v = STORAGE["data"].get(r)
+            pct = f" · {v[0] * 100 // v[1]}%" if v and v[1] else ""
+            rows.append([Btn(f"☁️ {acct(r)}{pct}", f"~c:{r}" if name == "clouds" else f"~b:{pid(r)}")])
+        if name == "files":
+            if state["last"]:
+                rows.append([Btn("⏩ Continue: " + state["last"][-24:], f"~b:{pid(state['last'])}")])
+            rows.append([Btn("🔎 Find a file", "~h:search")])
+            return "🗂 <b>File Manager</b>\n<i>Pick an account to browse. Rename, move, copy, delete and extract are on each file.</i>", Kb(rows + [nav()])
+        rows.append([Btn("➕ Add account", "~h:add"), Btn("📊 Storage", "~h:storage")])
+        return "☁️ <b>Cloud Storage</b>\n<i>Tap an account to browse or manage it.</i>", Kb(rows + [nav()])
+    if name == "add":
+        return ("➕ <b>Add account</b>\n<i>Which service?</i>",
+                Kb([[Btn("Google Drive", "~m:addg:"), Btn("MEGA", "~m:addm:")], nav("~h:clouds")]))
+    if name == "storage":
+        return "📊 <b>Storage</b>\n\n" + await storage_text(), Kb([[Btn("🔄 Refresh", "~h:storage")], nav("~h:clouds")])
+    if name == "tasks":
+        if not arg:
+            return (f"📋 <b>My Tasks</b>\n<i>{active} active · {c['queued']} queued · {c['failed']} failed</i>",
+                    Kb([[Btn(f"🟢 Active ({active})", "~h:tasks.active"), Btn(f"⏳ Queued ({c['queued']})", "~h:tasks.queued")],
+                        [Btn(f"✅ Completed ({c['done']})", "~h:tasks.done"), Btn(f"❌ Failed ({c['failed']})", "~h:tasks.failed")],
+                        [Btn("🕘 History", "~h:history"), Btn("📊 Status", "~h:status")], nav()]))
+        want = {"active": ("running", "paused"), "queued": ("queued",), "done": ("done",), "failed": ("failed", "cancelled")}.get(arg)
+        items = [(i, t) for i, t in tasks.items() if (want and t["state"] in want) or (arg == "torrent" and "🧲" in t["name"])]
+        rows = [[Btn(f"{ICON[t['state']]} #{i} {t['name'][:28]}", f"~t:{i}")] for i, t in items[-8:][::-1]]
+        return (f"📋 <b>{arg.title()} tasks</b>" + ("" if items else "\n<i>Nothing here.</i>")), Kb(rows + [[Btn("🔄 Refresh", f"~h:tasks.{arg}")], nav("~h:tasks")])
+    if name == "history":
+        h = state["history"][-12:][::-1]
+        lines = [f"{ICON.get(x['state'], '')} {esc(x['at'])} · {esc(x['name'][:36])} · {dur(x['dur'])}" for x in h]
+        st = state["stats"]
+        return (f"🕘 <b>History</b>\n<i>{st['tasks']} tasks · {human(st['bytes'])} moved</i>\n\n" + ("\n".join(lines) or "Nothing yet")), \
+            Kb([[Btn("🗑 Clear", "~h:hclear")], nav("~h:tasks")])
+    if name == "hclear":
+        state["history"] = []
+        save_state()
+        return await screen("history", chat_id)
+    if name == "torrents":
+        if not TORRENT:
+            return ("🧲 <b>Torrents</b>\n<i>Turned off on this host.</i>\nGoogle Colab restricts torrents, so turn them on only on your own server.",
+                    Kb([nav()]))
+        return "🧲 <b>Torrents</b>", Kb([[Btn("🔎 Search", "~h:t_search"), Btn("➕ Add magnet", "~h:t_magnet")],
+                                       [Btn("📋 Active torrents", "~h:tasks.torrent")], nav()])
+    if name in ("t_search", "t_magnet"):
+        ask[chat_id] = ("tsearch" if name == "t_search" else "magnet", None)
+        return f"🧲 <i>Send {'the words to search for' if name == 't_search' else 'the magnet link'} now.</i>", Kb([nav("~h:torrents")])
+    if name == "settings":
+        s = state["settings"]
+        return ("⚙️ <b>Settings</b>",
+                Kb([[Btn("🔔 Notifications ›", "~h:notify")],
+                    [Btn(f"Concurrent tasks: {s['conc']}", "~g:conc")], [Btn(f"Auto-retry: {s['retries']}x", "~g:retries")],
+                    [Btn("Auto-delete source: " + ("On" if s["auto_del"] else "Off"), "~g:auto_del")],
+                    [Btn("Bandwidth: " + (s["bw"] + "B/s" if s["bw"] else "No limit"), "~g:bw")],
+                    [Btn("🤖 Automation rules ›", "~h:auto"), Btn("👤 Accounts ›", "~h:clouds")], nav()]))
+    if name == "notify":
+        s = state["settings"]
+        t = lambda k, text: [Btn(("🟢 " if s[k] else "⚪ ") + text, f"~g:{k}")]
+        return "🔔 <b>Notifications</b>\n<i>Tap to turn on or off.</i>", Kb([t("n_start", "Task started"), t("n_done", "Task completed"),
+                                                                             t("n_fail", "Task failed"), t("n_warn", "Storage warnings"), nav("~h:settings")])
+    if name == "auto":
+        return ("🤖 <b>Automation rules</b>\n<i>Scheduled and automatic transfers need a server that stays on. They are not available on Colab.</i>",
+                Kb([nav("~h:settings")]))
+    if name == "upload":
+        return "⬆️ <b>Upload</b>\n<i>Send or forward a file to this chat. I will ask where it should go.</i>", Kb([nav()])
+    if name == "status":
+        return (f"📊 <b>Status</b>\n\n{sysinfo()}\n\n🟢 {active} running · ⏳ {c['queued']} queued · ❌ {c['failed']} failed\n\n"
+                + await storage_text()), Kb([[Btn("🔄 Refresh", "~h:status")], nav("~h:tasks")])
+    return HELP, Kb([nav()])
+
+
+async def choose(msg, source, preset=None):
+    remotes = (await run("rclone", "listremotes")).split()
+    ops = new_ops(**{"del": state["settings"]["auto_del"] and source[0] == "cloud", **(preset or {})})
+    st = {"src": source, "opts": ["tg", "me"] + remotes, "sel": set(), "ops": ops}
+    menu = await msg.reply(review_text(st), reply_markup=dest_kb(st), quote=True)
+    pending[menu.id] = st
+
+
+def review_text(st):
+    o = st["ops"]
+    steps = [n for k, n in (("ex", "Extract"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split"), ("del", "Delete source")) if o[k]]
+    dests = ", ".join(esc(label(d)) for d in st["opts"] if d in st["sel"]) or "<i>none yet</i>"
+    return (f"📤 <b>Review transfer</b>\n{esc(describe(st['src']))}\n\n<b>To:</b> {dests}"
+            + (f"\n<b>Steps:</b> {', '.join(steps)}" if steps else "") + "\n\n<i>Pick destinations, then press Start.</i>")
 
 
 def pid(path, is_dir=True):
@@ -676,73 +982,8 @@ def meminfo():
 def sysinfo():
     mem, du, up = meminfo(), shutil.disk_usage("/"), int(time.time() - STARTED)
     ram, disk = 100 - mem["MemAvailable"] * 100 // mem["MemTotal"], du.used * 100 // du.total
-    return (f"🧠 RAM   {bar(ram)} {ram}%\n💾 Disk  {bar(disk)} {disk}% · {human(du.free)} free\n"
-            f"🖥 CPU load {os.getloadavg()[0]:.1f} of {os.cpu_count()} · ⏱ up {up // 3600}h {up % 3600 // 60}m")
-
-
-async def storage_text():
-    remotes = (await run("rclone", "listremotes")).split()
-
-    async def one(r):
-        try:
-            d = jparse(await asyncio.wait_for(run("rclone", "about", "--json", "--", r), 30))
-            used, total = d.get("used") or 0, d.get("total")
-            if total:
-                p = used * 100 // total
-                return f"☁️ <b>{esc(r.rstrip(':'))}</b>\n{bar(p)} {p}% · {human(used)} of {human(total)}"
-            return f"☁️ <b>{esc(r.rstrip(':'))}</b> · {human(used)} used"
-        except Exception:
-            return f"☁️ <b>{esc(r.rstrip(':'))}</b> · storage info not available"
-    return "\n".join(await asyncio.gather(*[one(r) for r in remotes])) or "No clouds connected"
-
-
-def home_kb():
-    return Kb([[Btn("☁️ Clouds", "~h:clouds"), Btn("🔎 Search", "~h:search")],
-               [Btn("🎬 Videos", "~h:video"), Btn("📋 Tasks", "~h:tasks")],
-               [Btn("📊 Status", "~h:status"), Btn("❓ Help", "~h:help")]])
-
-
-async def screen(name, chat_id):
-    n = lambda s: sum(1 for t in tasks.values() if t["state"] == s)
-    if name == "home":
-        try:
-            remotes = " · ".join(r.rstrip(":") for r in (await run("rclone", "listremotes")).split()) or "none yet"
-        except Exception:
-            remotes = "unavailable"
-        return (f"☁️ <b>Clouds Courier</b>\nHi {esc(GREET['name'])} 👋\n{DIV}\n"
-                f"🟢 {n('running')} running · ⏳ {n('queued')} waiting\n☁️ {esc(remotes)}\n{DIV}\n"
-                "<i>Send a file or a link to begin.</i>"), home_kb()
-    if name == "clouds":
-        remotes = (await run("rclone", "listremotes")).split()
-        rows = [[Btn("☁️ " + r.rstrip(":"), f"~b:{pid(r)}")] for r in remotes]
-        rows.append([Btn("📊 Storage", "~h:storage")] + HOME_ROW)
-        return "☁️ <b>Your clouds</b>\n<i>Tap one to browse. Add more with /addmega or /addgdrive.</i>", Kb(rows)
-    if name == "storage":
-        return "📊 <b>Storage</b>\n" + DIV + "\n" + await storage_text(), Kb([[Btn("☁️ Clouds", "~h:clouds")] + HOME_ROW])
-    if name == "search":
-        ask[chat_id] = ("search", None)
-        return ("🔎 <b>Search</b>\n<i>Send the words to look for. All your clouds are searched.</i>\n\n"
-                "<code>holiday</code>\n<code>holiday ext:mp4 min:100m</code>\n<code>gdrive: report ext:pdf</code>"), Kb([HOME_ROW])
-    if name == "video":
-        return ("🎬 <b>Videos</b>\n<i>Paste a YouTube or Vimeo link, or use /yt link for other sites.</i>\n"
-                "You will pick resolution, codec and container."), Kb([HOME_ROW])
-    if name == "tasks":
-        rows = [[Btn(f"{ICON[t['state']]} #{i} {t['name'][:28]}", f"~t:{i}")] for i, t in list(tasks.items())[-8:][::-1]]
-        rows.append([Btn("🔄 Refresh", "~h:tasks")] + HOME_ROW)
-        return ("📋 <b>Tasks</b>\n<i>Latest first. Tap one for controls.</i>" if tasks else "📋 <b>No tasks yet</b>"), Kb(rows)
-    if name == "status":
-        return (f"📊 <b>Status</b>\n{DIV}\n{sysinfo()}\n\n🟢 {n('running')} running · ⏳ {n('queued')} waiting · "
-                f"❌ {n('failed')} failed\n{DIV}\n" + await storage_text()), Kb([[Btn("🔄 Refresh", "~h:status")] + HOME_ROW])
-    return HELP, Kb([HOME_ROW])
-
-
-async def flash(chat_id, text, secs=4):
-    m = await app.send_message(chat_id, text)
-    await asyncio.sleep(secs)
-    try:
-        await m.delete()
-    except Exception:
-        pass
+    return (f"RAM   {bar(ram)} {ram}%\nDisk  {bar(disk)} {disk}% · {human(du.free)} free\n"
+            f"CPU load {os.getloadavg()[0]:.1f} of {os.cpu_count()} · up {up // 3600}h {up % 3600 // 60}m")
 
 
 async def folder_screen(path, page=0):
@@ -751,20 +992,21 @@ async def folder_screen(path, page=0):
     n, per = len(items), 8
     pages = max(1, -(-n // per))
     page = max(0, min(page, pages - 1))
+    state["last"] = path
     rows = []
     for it in items[page * per:(page + 1) * per]:
         text = ("📁 " if it["IsDir"] else icon_for(it["Name"]) + " ") + it["Name"][:36] + ("" if it["IsDir"] else f" · {human(it['Size'])}")
         rows.append([Btn(text, f"~b:{pid(join(path, it['Name']), it['IsDir'])}")])
     here, par = pid(path), parent(path)
-    nav = [Btn("⬆ Up", f"~b:{pid(par)}") if par else Btn("☁️ Clouds", "~h:clouds")]
+    row = [Btn("⬆ Up", f"~b:{pid(par)}") if par else Btn("☁️ Accounts", "~h:clouds")]
     if page > 0:
-        nav.append(Btn("◀", f"~p:{here}:{page - 1}"))
+        row.append(Btn("◀", f"~p:{here}:{page - 1}"))
     if page < pages - 1:
-        nav.append(Btn("▶", f"~p:{here}:{page + 1}"))
-    rows += [nav, [Btn("📤 Send this folder", f"~a:send:{here}"), Btn("📁 New folder", f"~a:mkdir:{here}")],
-             [Btn("🔄 Refresh", f"~p:{here}:{page}")] + HOME_ROW]
-    name = path.rstrip("/").rsplit("/", 1)[-1] if parent(path) else path.rstrip(":")
-    return (f"📂 <b>{esc(name)}</b>\n<code>{esc(path)}</code>\n{n} item(s)" + (f" · page {page + 1} of {pages}" if pages > 1 else "")
+        row.append(Btn("▶", f"~p:{here}:{page + 1}"))
+    rows += [row, [Btn("📤 Send this folder", f"~a:send:{here}"), Btn("📁 New folder", f"~a:mkdir:{here}")],
+             [Btn("🔄 Refresh", f"~p:{here}:{page}"), Btn("🏠 Menu", "~h:home")]]
+    top = acct(path.split(":", 1)[0] + ":") + (" / " + path.split(":", 1)[1] if path.split(":", 1)[1] else "")
+    return (f"📂 <b>{esc(top)}</b>\n{n} item(s)" + (f" · page {page + 1} of {pages}" if pages > 1 else "")
             + ("\n<i>This folder is empty.</i>" if not n else "")), Kb(rows)
 
 
@@ -775,15 +1017,32 @@ async def file_screen(path):
             [Btn("✏️ Rename", f"~a:ren:{k}"), Btn("🗑 Delete", f"~a:del:{k}")]]
     if info["Name"].lower().endswith(ARCH):
         rows.append([Btn("📦 Extract…", f"~a:ex:{k}")])
-    rows.append([Btn("⬅ Back", f"~b:{pid(par)}") if par else Btn("☁️ Clouds", "~h:clouds")] + HOME_ROW)
-    return (f"{icon_for(info['Name'])} <b>{esc(info['Name'])}</b>\n{DIV}\n📏 {human(info['Size'])}\n"
-            f"🗓 {esc(info.get('ModTime', '')[:16].replace('T', ' '))}\n🏷 {esc(info.get('MimeType', '?'))}\n"
-            f"📍 <code>{esc(par or path)}</code>"), Kb(rows)
+    rows.append([Btn("⬅ Back", f"~b:{pid(par)}") if par else Btn("☁️ Accounts", "~h:clouds"), Btn("🏠 Menu", "~h:home")])
+    return (f"{icon_for(info['Name'])} <b>{esc(info['Name'])}</b>\n\n{human(info['Size'])} · "
+            f"{esc(info.get('ModTime', '')[:16].replace('T', ' '))}\n{esc(info.get('MimeType', '?'))}\n"
+            f"<code>{esc(acct(path.split(':', 1)[0] + ':'))}</code>"), Kb(rows)
+
+
+def results_view(k, page):
+    r = RES[k]
+    found, per = r["found"], 8
+    pages = max(1, -(-len(found) // per))
+    page = max(0, min(page, pages - 1))
+    rows = [[Btn(f"{icon_for(p)} {p.rsplit('/', 1)[-1][:30]} · {human(sz)}", f"~b:{pid(p, False)}")] for p, sz in found[page * per:(page + 1) * per]]
+    row = ([Btn("◀", f"~r:{k}:{page - 1}")] if page > 0 else []) + [Btn(f"{page + 1}/{pages}", f"~r:{k}:{page}")] \
+        + ([Btn("▶", f"~r:{k}:{page + 1}")] if page < pages - 1 else [])
+    by = {}
+    for p, _ in found:
+        by[acct(p.split(":", 1)[0] + ":")] = by.get(acct(p.split(":", 1)[0] + ":"), 0) + 1
+    return (f"🔎 <b>{len(found)} result(s)</b> for <code>{esc(r['q'][:40])}</code>\n<i>" + " · ".join(f"{esc(n)} {c}" for n, c in by.items()) + "</i>",
+            Kb(rows + [row, [Btn("🔎 New search", "~h:search"), Btn("🏠 Menu", "~h:home")]]))
 
 
 async def do_search(m, text):
     remotes = (await run("rclone", "listremotes")).split()
-    words, ext, mn, mx, only = [], None, 0, None, None
+    sel = state["search_sel"]
+    only = [r for r in remotes if sel is None or r in sel]
+    words, ext, mn, mx = [], None, 0, None
     for t in text.split():
         low = t.lower()
         if t in remotes:
@@ -799,8 +1058,10 @@ async def do_search(m, text):
     word = " ".join(words)
     if not (word or ext):
         return await m.reply("Type a word or a filter, such as <code>ext:pdf</code>")
+    state["recent"] = ([text] + [x for x in state["recent"] if x != text])[:8]
+    save_state()
     pat = f"*{word}*" + (f".{ext}" if ext else "")
-    wait = await m.reply("🔎 <i>Searching your clouds…</i>")
+    wait = await m.reply("🔎 <i>Searching…</i>")
 
     async def one(r):
         try:
@@ -814,12 +1075,128 @@ async def do_search(m, text):
             if p and sz.isdigit() and int(sz) >= mn and (mx is None or int(sz) <= mx):
                 res.append((join(r, p), int(sz)))
         return res
-    found = [x for part in await asyncio.gather(*[one(r) for r in (only or remotes)]) for x in part]
+    found = [x for part in await asyncio.gather(*[one(r) for r in only]) for x in part]
     if not found:
-        return await wait.edit("🔎 <b>No matches</b>\n<i>Try fewer words or another filter.</i>", reply_markup=Kb([HOME_ROW]))
-    rows = [[Btn(f"{icon_for(p)} {p.rsplit('/', 1)[-1][:32]} · {human(sz)}", f"~b:{pid(p, False)}")] for p, sz in found[:10]]
-    await wait.edit(f"🔎 <b>{len(found)} result(s)</b>" + ("\n<i>Showing 10. Narrow the search to see others.</i>" if len(found) > 10 else ""),
-                    reply_markup=Kb(rows + [HOME_ROW]))
+        return await wait.edit("🔎 <b>No matches</b>\n<i>Try fewer words or another filter.</i>", reply_markup=Kb([nav("~h:search")]))
+    if len(RES) > 200:
+        RES.clear()
+    k = str(len(RES))
+    RES[k] = {"found": found, "q": text}
+    t, kb = results_view(k, 0)
+    await wait.edit(t, reply_markup=kb)
+
+
+async def do_tsearch(m, query):
+    if not (TORRENT and TORZNAB):
+        return await m.reply("Torrent search needs ENABLE_TORRENT=1 and TORZNAB_URL (your own Jackett or Prowlarr link). " + TORRENT_OFF)
+    res = await asyncio.to_thread(torznab, query)
+    if not res:
+        return await m.reply("No results")
+    lines = [esc(f"{i + 1}. {r[0][:70]} · {human(r[1])} · seeders {r[2]}") for i, r in enumerate(res)]
+    btns = [Btn(str(i + 1), f"r:{i}") for i in range(len(res))]
+    menu = await m.reply("\n".join(lines), reply_markup=Kb([btns[:4], btns[4:]] if btns[4:] else [btns]))
+    pending[menu.id] = {"res": [r[3] for r in res]}
+
+
+def new_rid(name, existing):
+    base = re.sub(r"[^a-z0-9]", "", name.lower())[:14] or "acct"
+    rid, n = base, 1
+    while rid + ":" in existing:
+        n += 1
+        rid = f"{base}{n}"
+    return rid
+
+
+async def send_signin(chat_id, rid, disp):
+    if not (CID and CSEC):
+        return await app.send_message(chat_id, "Add the GD_CLIENT_ID and GD_CLIENT_SECRET secrets first")
+    waiting[chat_id] = (rid, disp)
+    q = urllib.parse.urlencode({"client_id": CID, "redirect_uri": REDIRECT, "response_type": "code",
+                                "scope": "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email",
+                                "access_type": "offline", "prompt": "consent"})
+    url = "https://accounts.google.com/o/oauth2/auth?" + q
+    await app.send_message(chat_id, f'🔐 <b>Connect {esc(disp)}</b>\n1. <a href="{html.escape(url)}">Open this link</a> and sign in.\n'
+                           "2. The next page fails to load. That is normal.\n3. Copy the full address from the address bar and send it here.")
+
+
+async def finish_drive(m):
+    rid, disp = waiting.pop(m.chat.id)
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(m.text.strip()).query).get("code", [""])[0]
+    try:
+        await m.delete()
+    except Exception:
+        pass
+    try:
+        token, email = await asyncio.to_thread(exchange, code)
+        await run("rclone", "config", "create", rid, "drive", "scope", "drive",
+                  "client_id", CID, "client_secret", CSEC, "token", token)
+        state["names"][rid + ":"] = disp
+        if email:
+            state["emails"][rid + ":"] = email
+        save_state()
+        await app.send_message(m.chat.id, f"✅ <b>{esc(disp)}</b> connected" + (f"\n{esc(email)}" if email else ""))
+    except Exception as e:
+        await app.send_message(m.chat.id, f"⚠️ Sign-in failed. {friendly(e)}")
+
+
+async def handle_ask(m, kind, data):
+    text = m.text.strip()
+    cid = m.chat.id
+    try:
+        if kind == "search":
+            return await do_search(m, text)
+        if kind == "tsearch":
+            return await do_tsearch(m, text)
+        if kind == "magnet":
+            return await (choose(m, ("torrent", text)) if text.startswith("magnet:") else m.reply("That is not a magnet link"))
+        if kind == "yt":
+            return await ytmenu(m, text)
+        if kind in ("pw", "cap"):
+            st = pending.get(data)
+            if not st:
+                return await m.reply("That menu expired. Send the file again")
+            st["ops"][kind] = text
+            if kind == "pw":
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+            await app.edit_message_reply_markup(cid, data, ops_kb(st))
+            return asyncio.create_task(flash(cid, "✅ Saved. Press ⬅ Back, then ▶ Start", 6))
+        if kind == "rename":
+            if "/" in text or ":" in text:
+                return await m.reply("Use a plain name, without / or :")
+            dst = split(data)[0] + text
+            return await add(m, f"rename {data}", lambda: run("rclone", "moveto", "--", data, dst), meta={"type": "rename", "source": data, "dest": dst})
+        if kind == "mkdir":
+            await run("rclone", "mkdir", "--", join(data, text))
+            return asyncio.create_task(flash(cid, "✅ Folder created"))
+        if kind == "acctname":
+            state["names"][data] = text[:30]
+            save_state()
+            return asyncio.create_task(flash(cid, f"✅ Renamed to {esc(text[:30])}"))
+        if kind == "newname":
+            existing = (await run("rclone", "listremotes")).split()
+            rid = new_rid(text, existing)
+            if data == "drive":
+                return await send_signin(cid, rid, text[:30])
+            ask[cid] = ("megaemail", (rid, text[:30]))
+            return await m.reply("What is the MEGA account email?")
+        if kind == "megaemail":
+            ask[cid] = ("megapw", (*data, text))
+            return await m.reply("Now the password. I will delete your message.")
+        if kind == "megapw":
+            rid, name, email = data
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            await run("rclone", "config", "create", rid, "mega", "user", email, "pass", text)
+            state["names"][rid + ":"], state["emails"][rid + ":"] = name, email
+            save_state()
+            return await app.send_message(cid, f"✅ <b>{esc(name)}</b> connected\n{esc(email)}")
+    except Exception as e:
+        return await m.reply(f"⚠️ {friendly(e)}")
 
 
 def task_kb(i, t):
@@ -832,7 +1209,7 @@ def task_kb(i, t):
         row.append(Btn("▶ Resume", f"~t:{i}:r"))
     if s in ("failed", "cancelled", "done"):
         row += [Btn("🔁 Retry", f"~t:{i}:t"), Btn("🗑 Remove", f"~t:{i}:d")]
-    return Kb([row, [Btn("🔄 Refresh", f"~t:{i}"), Btn("📋 Tasks", "~h:tasks")]])
+    return Kb([row, [Btn("🔄 Refresh", f"~t:{i}"), Btn("📄 Details", f"~t:{i}:i"), Btn("📋 Tasks", "~h:tasks")]])
 
 
 async def ui_inner(q):
@@ -857,6 +1234,64 @@ async def ui_inner(q):
         if not path:
             return "Expired. Open the menu again"
         return await show(*(await folder_screen(path, page) if is_dir else await file_screen(path)))
+    if kind == "c":
+        info = (await remote_types()).get(rest, "")
+        v = (await storage_info()).get(rest)
+        text = f"☁️ <b>{esc(acct(rest))}</b>\n{esc(PROV.get(info, info or 'Cloud'))}" + (f"\n{esc(state['emails'][rest])}" if rest in state["emails"] else "")
+        if v and v[1]:
+            text += f"\n\n{bar(v[0] * 100 // v[1])} {v[0] * 100 // v[1]}% · {human(v[0])} of {human(v[1])}"
+        return await show(text, Kb([[Btn("📂 Browse", f"~b:{pid(rest)}"), Btn("✏️ Rename", f"~m:ren:{rest}")],
+                                    [Btn("🗑 Disconnect", f"~m:del:{rest}")], nav("~h:clouds")]))
+    if kind == "m":
+        act, _, r = rest.partition(":")
+        if act in ("addg", "addm"):
+            ask[msg.chat.id] = ("newname", "drive" if act == "addg" else "mega")
+            return await msg.reply("Name this account, for example <i>Work Drive</i>.")
+        if act == "ren":
+            ask[msg.chat.id] = ("acctname", r)
+            return await msg.reply("Send the new name for this account.")
+        if act == "del":
+            return await show(f"🗑 <b>Disconnect {esc(acct(r))}?</b>\n<i>Your files stay in the cloud. Only the link to the bot is removed.</i>",
+                              Kb([[Btn("Yes, disconnect", f"~m:yes:{r}"), Btn("Cancel", f"~c:{r}")]]))
+        if act == "yes":
+            if r == "gdrive:":
+                return "This account holds the bot's backup. Keep it connected"
+            await run("rclone", "config", "delete", r.rstrip(":"))
+            state["names"].pop(r, None)
+            state["emails"].pop(r, None)
+            STORAGE["at"] = 0
+            save_state()
+            return await show(*await screen("clouds", msg.chat.id))
+    if kind == "g":
+        s = state["settings"]
+        if rest in CYCLES:
+            opts = CYCLES[rest]
+            s[rest] = opts[(opts.index(s[rest]) + 1) % len(opts)] if s[rest] in opts else opts[0]
+        elif rest in s:
+            s[rest] = not s[rest]
+        save_state()
+        return await show(*await screen("notify" if rest.startswith("n_") else "settings", msg.chat.id))
+    if kind == "s":
+        act, _, r = rest.partition(":")
+        remotes = (await run("rclone", "listremotes")).split()
+        if act == "all":
+            state["search_sel"] = None
+        elif act == "t":
+            cur_sel = set(remotes) if state["search_sel"] is None else set(state["search_sel"])
+            cur_sel ^= {r}
+            state["search_sel"] = None if cur_sel >= set(remotes) else sorted(cur_sel & set(remotes))
+        elif act == "go":
+            ask[msg.chat.id] = ("search", None)
+            return await msg.reply("🔎 Send the words to search for.")
+        elif act == "r":
+            return await do_search(msg, state["recent"][int(r)])
+        save_state()
+        return await show(*await screen("search", msg.chat.id))
+    if kind == "r":
+        k, _, pg = rest.partition(":")
+        if k not in RES:
+            return "Expired. Search again"
+        return await show(*results_view(k, int(pg)))
     if kind == "a":
         act, _, k = rest.partition(":")
         path = paths.get(k, (None, None))[0]
@@ -893,13 +1328,15 @@ async def ui_inner(q):
                 os.kill(p, signal.SIGSTOP if act == "p" else signal.SIGCONT)
             t["state"] = "paused" if act == "p" else "running"
         elif act == "t":
-            await add(t["msg"], t["name"], t["make"])
+            await add(t["msg"], t["name"], t["make"], meta=t.get("meta"))
             return "Retry queued"
         elif act == "d":
             if t["state"] in ("running", "paused"):
                 return "Cancel it first"
             tasks.pop(i)
             return await show(*await screen("tasks", msg.chat.id))
+        elif act == "i":
+            return await show(details_text(i, t), Kb([[Btn("⬅ Back", f"~t:{i}")] + nav()]))
         await asyncio.sleep(0.5)
         return await show(card_text(i, t), task_kb(i, t))
     if kind == "o":
@@ -910,11 +1347,10 @@ async def ui_inner(q):
         if rest == "open":
             return await show(head, ops_kb(st))
         if rest == "back":
-            return await show(f"📤 <b>Send</b>\n{esc(describe(st['src']))}\n{DIV}\n<i>Pick one or more destinations:</i>", dest_kb(st))
+            return await show(review_text(st), dest_kb(st))
         if rest in ("pw", "cap"):
             ask[msg.chat.id] = (rest, msg.id)
-            return await msg.reply("🔐 Send the password now. I will delete your message." if rest == "pw"
-                                   else "✍️ Send the caption now.")
+            return await msg.reply("🔐 Send the password now. I will delete your message." if rest == "pw" else "✍️ Send the caption now.")
         if rest in st["ops"]:
             st["ops"][rest] = not st["ops"][rest]
         return await show(head, ops_kb(st))
@@ -940,12 +1376,17 @@ async def monitor():
     while True:
         await asyncio.sleep(60)
         try:
+            if time.time() - STORAGE["at"] > 600:
+                await storage_info(True)
             warn = []
             if shutil.disk_usage("/").free < 1_000_000_000:
                 warn.append("Disk space is under 1 GB")
             if meminfo()["MemAvailable"] < 300_000_000:
                 warn.append("Memory is under 300 MB")
-            if warn and time.time() - last > 3600:
+            for r, v in STORAGE["data"].items():
+                if v and v[1] and v[0] * 100 // v[1] >= 90:
+                    warn.append(f"{acct(r)} is {v[0] * 100 // v[1]}% full")
+            if warn and state["settings"]["n_warn"] and time.time() - last > 3600:
                 last = time.time()
                 await app.send_message(OWNER, "⚠️ " + esc("\n".join(warn)))
         except Exception as e:
@@ -956,8 +1397,12 @@ async def monitor():
 async def help_(_, m):
     ask.pop(m.chat.id, None)
     GREET["name"] = (m.from_user.first_name if m.from_user else None) or "there"
-    await m.reply("👋 Ready. Use the buttons below or just send a file or link.", reply_markup=ReplyKeyboardMarkup(
-        [["🏠 Menu", "☁️ Clouds"], ["🔎 Search", "📋 Tasks"]], resize_keyboard=True))
+    if m.command[0] == "start":
+        try:
+            x = await m.reply("·", reply_markup=ReplyKeyboardRemove())
+            await x.delete()
+        except Exception:
+            pass
     text, kb = await screen("help" if m.command[0] == "help" else "home", m.chat.id)
     await m.reply(text, reply_markup=kb)
 
@@ -1032,17 +1477,9 @@ async def commands(_, m):
             await m.reply("\n".join(esc(f"{i}: {t['state']} - {t['name']}") for i, t in tasks.items()
                                     if t["name"].startswith("torrent")) or "No torrent tasks")
         elif cmd == "tsearch":
-            if not (TORRENT and TORZNAB):
-                return await m.reply("Torrent search needs ENABLE_TORRENT=1 and TORZNAB_URL (your own Jackett or Prowlarr link). " + TORRENT_OFF)
-            res = await asyncio.to_thread(torznab, " ".join(a))
-            if not res:
-                return await m.reply("No results")
-            lines = [esc(f"{i + 1}. {r[0][:70]} · {human(r[1])} · seeders {r[2]}") for i, r in enumerate(res)]
-            btns = [Btn(str(i + 1), f"r:{i}") for i in range(len(res))]
-            menu = await m.reply("\n".join(lines), reply_markup=Kb([btns[:4], btns[4:]] if btns[4:] else [btns]))
-            pending[menu.id] = {"res": [r[3] for r in res]}
+            await do_tsearch(m, " ".join(a))
         elif cmd in ("tasks", "history", "status"):
-            text, kb = await screen("status" if cmd == "status" else "tasks", m.chat.id)
+            text, kb = await screen(cmd, m.chat.id)
             await m.reply(text, reply_markup=kb)
         elif cmd == "logs":
             if a and a[0] == "file":
@@ -1102,15 +1539,7 @@ async def accounts(_, m):
             await run("rclone", "config", "create", name, "mega", "user", email, "pass", pw)
             await say(f"MEGA account {name}: connected. {await backup()}")
         else:
-            if not (CID and CSEC):
-                return await say("Add GD_CLIENT_ID and GD_CLIENT_SECRET secrets first")
-            waiting[m.chat.id] = name
-            q = urllib.parse.urlencode({"client_id": CID, "redirect_uri": REDIRECT, "response_type": "code",
-                                        "scope": "https://www.googleapis.com/auth/drive",
-                                        "access_type": "offline", "prompt": "consent"})
-            url = "https://accounts.google.com/o/oauth2/auth?" + q
-            await say(f'🔐 <b>Connect Google Drive</b>\n1. <a href="{html.escape(url)}">Open this link</a> and sign in.\n'
-                      "2. The next page fails to load. That is normal.\n3. Copy the full address from the address bar and send it here.")
+            await send_signin(m.chat.id, name, name)
     except IndexError:
         await say("Check the command. See /help")
     except Exception as e:
@@ -1125,32 +1554,8 @@ async def incoming(_, m):
         return await m.reply(text, reply_markup=kb)
     if m.text and m.chat.id in ask and not m.text.startswith("/"):
         kind, data = ask.pop(m.chat.id)
-        text = m.text.strip()
-        try:
-            if kind == "search":
-                return await do_search(m, text)
-            if kind in ("pw", "cap"):
-                st = pending.get(data)
-                if not st:
-                    return await m.reply("That menu expired. Send the file again")
-                st["ops"][kind] = text
-                if kind == "pw":
-                    try:
-                        await m.delete()
-                    except Exception:
-                        pass
-                await app.edit_message_reply_markup(m.chat.id, data, ops_kb(st))
-                return asyncio.create_task(flash(m.chat.id, "✅ Saved. Press ⬅ Back, then ▶ Start", 6))
-            if kind == "rename":
-                if "/" in text or ":" in text:
-                    return await m.reply("Use a plain name, without / or :")
-                dst = split(data)[0] + text
-                return await add(m, f"rename {data}", lambda: run("rclone", "moveto", "--", data, dst))
-            if kind == "mkdir":
-                await run("rclone", "mkdir", "--", join(data, text))
-                return await m.reply("✅ Folder created")
-        except Exception as e:
-            return await m.reply(f"⚠️ {friendly(e)}")
+        if kind != "link":
+            return await handle_ask(m, kind, data)
     doc = m.document
     if doc and (doc.file_name or "").lower().endswith(".torrent"):
         return await choose(m, ("torrentmsg", m)) if TORRENT else await m.reply(TORRENT_OFF)
@@ -1162,19 +1567,7 @@ async def incoming(_, m):
         except Exception as e:
             return await m.reply(f"⚠️ {friendly(e)}")
     if m.text and m.chat.id in waiting and "code=" in m.text:
-        name = waiting.pop(m.chat.id)
-        code = urllib.parse.parse_qs(urllib.parse.urlparse(m.text.strip()).query).get("code", [""])[0]
-        try:
-            await m.delete()
-        except Exception:
-            pass
-        try:
-            token = await asyncio.to_thread(exchange, code)
-            await run("rclone", "config", "create", name, "drive", "scope", "drive",
-                      "client_id", CID, "client_secret", CSEC, "token", token)
-            return await app.send_message(m.chat.id, f"Google Drive {name}: connected. {await backup()}")
-        except Exception as e:
-            return await app.send_message(m.chat.id, f"⚠️ Sign-in failed. {friendly(e)}")
+        return await finish_drive(m)
     if m.media:
         return await choose(m, ("msg", m))
     link = TG_LINK.match(m.text)
@@ -1199,6 +1592,12 @@ async def incoming(_, m):
 
 @app.on_callback_query(filters.user(OWNER))
 async def picked(_, q):
+    key, now = (q.message.id, q.data), time.time()
+    if now - LAST.get(key, 0) < 0.7:
+        return await q.answer()
+    if len(LAST) > 500:
+        LAST.clear()
+    LAST[key] = now
     if q.data.startswith("~"):
         return await ui(q)
     if q.data in ("del", "keep"):
@@ -1252,9 +1651,10 @@ async def picked(_, q):
         pending.pop(q.message.id)
         dests = [d for d in st["opts"] if d in st["sel"]]
         return await add(q.message, f"{describe(st['src'])} → {', '.join(label(d) for d in dests)}",
-                         lambda: transfer(st["src"], dests, q.message, st["ops"]), card=q.message)
+                         lambda: transfer(st["src"], dests, q.message, st["ops"]), card=q.message,
+                         meta={"type": "transfer", "source": describe(st["src"]), "dest": ", ".join(label(d) for d in dests)})
     st["sel"] ^= {q.data}
-    await q.message.edit_reply_markup(dest_kb(st))
+    await q.message.edit(review_text(st), reply_markup=dest_kb(st))
     await q.answer()
 
 
@@ -1262,14 +1662,10 @@ async def main():
     await restore()
     await app.start()
     await app.set_bot_commands([BotCommand(c, d) for c, d in [
-        ("menu", "Open the main menu"), ("search", "Search your clouds"), ("tasks", "Your tasks"),
-        ("status", "Server and storage status"), ("ls", "List a folder"), ("get", "Fetch a cloud file"),
-        ("copy", "Copy a file"), ("move", "Move a file"), ("rename", "Rename a file"), ("delete", "Delete a file"),
-        ("mkdir", "Create a folder"), ("link", "Get a share link"), ("dupes", "Find duplicates"),
-        ("sync", "Copy new files"), ("yt", "Download a video"), ("addmega", "Connect MEGA"),
-        ("addgdrive", "Connect Google Drive"), ("removeremote", "Disconnect an account"),
-        ("logs", "Recent log lines"), ("help", "All commands")]])
-    workers = [asyncio.create_task(worker()) for _ in range(MAX_TASKS)] + [asyncio.create_task(monitor())]
+        ("menu", "Open the main menu"), ("search", "Search your files"), ("tasks", "My tasks"),
+        ("status", "Server and storage"), ("help", "Help and commands")]])
+    workers = [asyncio.create_task(worker()) for _ in range(4)] + [asyncio.create_task(monitor())]
+    asyncio.create_task(storage_info())
     print("Bot started")
     await idle()
     for w in workers:
