@@ -814,6 +814,9 @@ PROV = {"drive": "Google Drive", "mega": "MEGA", "dropbox": "Dropbox", "onedrive
 PICON = {"drive": "🔺", "mega": "🔴", "dropbox": "🟦", "onedrive": "🔷", "box": "📦", "pcloud": "🅿️", "s3": "🪣",
          "sftp": "🖥", "ftp": "🖥", "webdav": "🌐", "b2": "🔥", "local": "💾"}
 TYPES = {}
+SHORTP = {"drive": "Drive", "mega": "MEGA", "dropbox": "Dropbox", "onedrive": "OneDrive", "box": "Box", "pcloud": "pCloud",
+          "s3": "S3", "sftp": "SFTP", "ftp": "FTP", "webdav": "WebDAV", "b2": "B2", "local": "Local"}
+LOGO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logos")
 CYCLES = {"retries": [0, 1, 2, 3], "conc": [1, 2, 3, 4], "bw": ["", "2M", "5M", "10M", "20M"]}
 STORAGE = {"data": {}, "at": 0}
 HELP = ("❓ <b>Help</b>\n\n"
@@ -829,7 +832,8 @@ def acct(r):
 
 
 def bl(r):
-    return f"{PICON.get(TYPES.get(r, ''), '☁️')} {acct(r)}"
+    short = SHORTP.get(TYPES.get(r, ""))
+    return f"☁️ {acct(r)}" + (f" · {short}" if short else "")
 
 
 def label(d):
@@ -1319,6 +1323,13 @@ async def ui_inner(q):
     kind, _, rest = q.data[1:].partition(":")
 
     async def show(text, kb):
+        if msg.photo:  # a logo screen cannot be edited into text, so replace it
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            await app.send_message(msg.chat.id, text, reply_markup=kb)
+            return
         try:
             await msg.edit(text, reply_markup=kb)
         except Exception as e:
@@ -1342,8 +1353,17 @@ async def ui_inner(q):
         text = f"<b>{esc(bl(rest))}</b>\n{esc(PROV.get(info, info or 'Cloud'))}" + (f"\n{esc(state['emails'][rest])}" if rest in state["emails"] else "")
         if v and v[1]:
             text += f"\n\n{bar(v[0] * 100 // v[1])} {v[0] * 100 // v[1]}% · {human(v[0])} of {human(v[1])}"
-        return await show(text, Kb([[Btn("📂 Browse", f"~b:{pid(rest)}"), Btn("✏️ Rename", f"~m:ren:{rest}")],
-                                    [Btn("🗑 Disconnect", f"~m:del:{rest}")], nav("~h:clouds")]))
+        kb = Kb([[Btn("📂 Browse", f"~b:{pid(rest)}"), Btn("✏️ Rename", f"~m:ren:{rest}")],
+                 [Btn("🗑 Disconnect", f"~m:del:{rest}")], nav("~h:clouds")])
+        logo = os.path.join(LOGO_DIR, info + ".png")
+        if info and os.path.exists(logo):
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+            await app.send_photo(msg.chat.id, logo, caption=text, reply_markup=kb)
+            return None
+        return await show(text, kb)
     if kind == "m":
         act, _, r = rest.partition(":")
         if act in ("addg", "addm"):
