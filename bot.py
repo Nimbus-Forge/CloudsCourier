@@ -1,11 +1,11 @@
-import asyncio, contextvars, datetime, shlex, signal, time, xml.etree.ElementTree as ET, html, itertools, json, logging, os, re, shutil, tempfile, urllib.parse, urllib.request
+import asyncio, contextvars, datetime, shlex, signal, sqlite3, time, xml.etree.ElementTree as ET, html, itertools, json, logging, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters, idle, utils
 from pyrogram.enums import ParseMode
-from pyrogram.types import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from pyrogram.types import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, ReplyKeyboardMarkup, ReplyKeyboardRemove, InlineQueryResultArticle, InputTextMessageContent
 
 utils.MIN_CHANNEL_ID = -1009999999999  # allow newer channel IDs
 
@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = {"n_start": False, "n_done": True, "n_fail": True, "n_warn": 
 
 def load_state():
     d = {"names": {}, "emails": {}, "recent": [], "history": [], "stats": {"tasks": 0, "bytes": 0},
-         "last": None, "search_sel": None, "settings": dict(DEFAULT_SETTINGS)}
+         "last": None, "search_sel": None, "rules": [], "rule_seq": 0, "settings": dict(DEFAULT_SETTINGS)}
     try:
         saved = json.load(open(STATE_FILE))
         d.update({k: v for k, v in saved.items() if k != "settings"})
@@ -948,8 +948,11 @@ async def screen(name, chat_id):
         rows = [[Btn(("☑ " if sel is None else "☐ ") + "All clouds", "~s:all")]]
         rows += [[Btn(("☑ " if sel is None or r in sel else "☐ ") + bl(r), f"~s:t:{r}")] for r in remotes]
         rows += [[Btn("🕘 " + q[:30], f"~s:r:{i}")] for i, q in enumerate(state["recent"][:3])]
-        return ("🔎 <b>Search Files</b>\n<i>Search in:</i>\n\n💡 Tip: add <code>ext:pdf</code> <code>min:10m</code> to filter.",
-                Kb(rows + [[Btn("🔎 Search", "~s:go")], nav()]))
+        idxline = (f"⚡ Index: {IDX['count']:,} files · updated {time.strftime('%H:%M', time.localtime(IDX['last']))}" if IDX["count"]
+                   else "⏳ Index not ready yet") + (" · scanning…" if IDX["building"] else "")
+        return (f"🔎 <b>Search Files</b>\n<i>Search in:</i>\n\n{idxline}\n💡 Tip: add <code>ext:pdf</code> <code>min:10m</code> to filter."
+                + (f"\n⌨️ Or type <code>@{BOT['name']} words</code> in the message box for live results." if BOT["name"] else ""),
+                Kb(rows + [[Btn("🔎 Search", "~s:go"), Btn("🔄 Re-scan", "~s:scan")], nav()]))
     if name in ("clouds", "files"):
         types = await remote_types()
         if time.time() - STORAGE["at"] > 300:
@@ -1014,8 +1017,7 @@ async def screen(name, chat_id):
         return "🔔 <b>Notifications</b>\n<i>Tap to turn on or off.</i>", Kb([t("n_start", "▶️ Task started"), t("n_done", "✅ Task completed"),
                                                                              t("n_fail", "❌ Task failed"), t("n_warn", "⚠️ Storage warnings"), nav("~h:settings")])
     if name == "auto":
-        return ("🤖 <b>Automation rules</b>\n<i>Scheduled and automatic transfers need a server that stays on. They are not available on Colab.</i>",
-                Kb([nav("~h:settings")]))
+        return rules_screen()
     if name == "upload":
         return "⬆️ <b>Upload</b>\n<i>Send or forward a file to this chat. I will ask where it should go.</i>", Kb([nav()])
     if name == "status":
@@ -1138,15 +1140,121 @@ def results_view(k, page):
     by = {}
     for p, _ in found:
         by[bl(p.split(":", 1)[0] + ":")] = by.get(bl(p.split(":", 1)[0] + ":"), 0) + 1
-    return (f"🔎 <b>{len(found)} result(s)</b> for <code>{esc(r['q'][:40])}</code>\n<i>" + " · ".join(f"{esc(n)} {c}" for n, c in by.items()) + "</i>",
+    return (f"🔎 <b>{len(found)} result(s)</b> for <code>{esc(r['q'][:40])}</code>\n<i>" + " · ".join(f"{esc(n)} {c}" for n, c in by.items()) + "</i>" + (f"\n{esc(r['note'])}" if r.get("note") else ""),
             Kb(rows + [row, [Btn("🔎 New search", "~h:search"), Btn("🏠 Menu", "~h:home")]]))
 
 
-async def do_search(m, text):
-    remotes = list(await remote_types())
-    sel = state["search_sel"]
-    only = [r for r in remotes if sel is None or r in sel]
-    words, ext, mn, mx = [], None, 0, None
+INDEX_DB = os.environ.get("INDEX_DB", "/content/index.db" if os.path.isdir("/content") else "index.db")
+IDX = {"building": False, "last": 0, "count": 0}
+BOT = {"name": ""}
+DRAFT = {}
+INTERVALS = {60: "hour", 360: "6 hours", 720: "12 hours", 1440: "day"}
+
+
+def _db():
+    return sqlite3.connect(INDEX_DB)
+
+
+def idx_reset():
+    c = _db()
+    c.execute("DROP TABLE IF EXISTS files_new")
+    c.execute("CREATE TABLE files_new (id INTEGER PRIMARY KEY, remote TEXT, path TEXT, name TEXT, size INTEGER)")
+    c.commit()
+    c.close()
+
+
+def idx_insert(rows):
+    c = _db()
+    c.executemany("INSERT INTO files_new (remote, path, name, size) VALUES (?,?,?,?)", rows)
+    c.commit()
+    c.close()
+
+
+def idx_swap():
+    c = _db()
+    c.execute("DROP TABLE IF EXISTS files")
+    c.execute("ALTER TABLE files_new RENAME TO files")
+    n = c.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+    c.commit()
+    c.close()
+    return n
+
+
+def idx_count():
+    try:
+        c = _db()
+        n = c.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        c.close()
+        return n
+    except sqlite3.Error:
+        return 0
+
+
+def idx_get(rowid):
+    c = _db()
+    row = c.execute("SELECT remote, path FROM files WHERE id = ?", (rowid,)).fetchone()
+    c.close()
+    return row
+
+
+def idx_query(words, ext, mn, mx, remotes, limit=200):
+    like = lambda w: "%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    q, args = "SELECT id, remote, path, size FROM files WHERE 1=1", []
+    for w in words:
+        q += " AND name LIKE ? ESCAPE '\\'"
+        args.append(like(w))
+    if ext:
+        q += " AND name LIKE ? ESCAPE '\\'"
+        args.append(like("." + ext)[:-1])
+    if mn:
+        q += " AND size >= ?"
+        args.append(mn)
+    if mx is not None:
+        q += " AND size <= ?"
+        args.append(mx)
+    if remotes:
+        q += " AND remote IN (%s)" % ",".join("?" * len(remotes))
+        args += list(remotes)
+    q += " ORDER BY length(name), name LIMIT ?"
+    args.append(limit)
+    c = _db()
+    rows = c.execute(q, args).fetchall()
+    c.close()
+    return rows
+
+
+async def build_index():
+    if IDX["building"]:
+        return
+    IDX["building"] = True
+    try:
+        await asyncio.to_thread(idx_reset)
+        for r in list(await remote_types()):
+            p = await asyncio.create_subprocess_exec(
+                "rclone", "lsf", "-R", "--files-only", "--format", "ps", "--separator", "|", "--", r,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+            batch = []
+            async for line in p.stdout:
+                path, _, sz = line.decode(errors="replace").rstrip("\n").rpartition("|")
+                if path and sz.isdigit():
+                    batch.append((r, path, path.rsplit("/", 1)[-1], int(sz)))
+                if len(batch) >= 2000:
+                    await asyncio.to_thread(idx_insert, batch)
+                    batch = []
+            if batch:
+                await asyncio.to_thread(idx_insert, batch)
+            await p.wait()
+        IDX["count"] = await asyncio.to_thread(idx_swap)
+        IDX["last"] = time.time()
+        log.info("index built: %s files", IDX["count"])
+    except Exception as e:
+        log.error("index failed: %s", str(e)[-200:])
+    finally:
+        IDX["building"] = False
+
+
+def parse_query(text, remotes):
+    words, ext, mn, mx, only = [], None, 0, None, None
     for t in text.split():
         low = t.lower()
         if t in remotes:
@@ -1159,13 +1267,11 @@ async def do_search(m, text):
             mx = sizeparse(low[4:])
         else:
             words.append(t)
-    word = " ".join(words)
-    if not (word or ext):
-        return await m.reply("Type a word or a filter, such as <code>ext:pdf</code>")
-    state["recent"] = ([text] + [x for x in state["recent"] if x != text])[:8]
-    save_state()
-    pat = f"*{word}*" + (f".{ext}" if ext else "")
-    wait = await m.reply("🔎 <i>Searching…</i>")
+    return words, ext, mn, mx, only
+
+
+async def live_search(only, words, ext, mn, mx):
+    pat = f"*{' '.join(words)}*" + (f".{ext}" if ext else "")
 
     async def one(r):
         try:
@@ -1179,15 +1285,97 @@ async def do_search(m, text):
             if p and sz.isdigit() and int(sz) >= mn and (mx is None or int(sz) <= mx):
                 res.append((join(r, p), int(sz)))
         return res
-    found = [x for part in await asyncio.gather(*[one(r) for r in only]) for x in part]
+    return [x for part in await asyncio.gather(*[one(r) for r in only]) for x in part]
+
+
+async def do_search(m, text):
+    remotes = list(await remote_types())
+    sel = state["search_sel"]
+    words, ext, mn, mx, only = parse_query(text, remotes)
+    only = only or [r for r in remotes if sel is None or r in sel]
+    if not (words or ext):
+        return await m.reply("Type a word or a filter, such as <code>ext:pdf</code>")
+    state["recent"] = ([text] + [x for x in state["recent"] if x != text])[:8]
+    save_state()
+    wait = await m.reply("🔎 <i>Searching…</i>")
+    if IDX["count"]:
+        rows = await asyncio.to_thread(idx_query, words, ext, mn, mx, only)
+        found = [(join(r, p), sz) for _, r, p, sz in rows]
+        note = f"⚡ Instant · index from {time.strftime('%H:%M', time.localtime(IDX['last']))}"
+    else:
+        found = await live_search(only, words, ext, mn, mx)
+        note = "🐢 Live search · the index is not ready yet"
     if not found:
         return await wait.edit("🔎 <b>No matches</b>\n<i>Try fewer words or another filter.</i>", reply_markup=Kb([nav("~h:search")]))
     if len(RES) > 200:
         RES.clear()
     k = str(len(RES))
-    RES[k] = {"found": found, "q": text}
+    RES[k] = {"found": found, "q": text, "note": note}
     t, kb = results_view(k, 0)
     await wait.edit(t, reply_markup=kb)
+
+
+def rule_text(r):
+    return (f"{'🟢' if r['on'] else '⏸'} <b>{esc(r['name'])}</b>\n📥 <code>{esc(r['src'])}</code>\n📤 <code>{esc(r['dst'])}</code>\n"
+            f"🔁 Every {INTERVALS.get(r['every'], str(r['every']) + ' min')}"
+            + (f"\n🕒 Last run {time.strftime('%d %b %H:%M', time.localtime(r['last']))}" if r["last"] else "\n🕒 Not run yet"))
+
+
+def rule_kb(r):
+    return Kb([[Btn("⏸ Disable" if r["on"] else "🟢 Enable", f"~u:t:{r['id']}"), Btn("▶️ Run now", f"~u:x:{r['id']}")],
+               [Btn("🔁 Change interval", f"~u:i:{r['id']}"), Btn("🗑 Delete", f"~u:d:{r['id']}")], nav("~h:auto")])
+
+
+def rules_screen():
+    rows = [[Btn(f"{'🟢' if r['on'] else '⏸'} {r['name'][:24]} · {INTERVALS.get(r['every'], '?')}", f"~u:r:{r['id']}")] for r in state["rules"]]
+    return ("🤖 <b>Automation rules</b>\n<i>Copies new and changed files on a schedule. Nothing is ever deleted.</i>\n\n"
+            "⚠️ Rules run only while the bot is online. On Colab that is while your session is open. "
+            "A server keeps them running all the time." + ("" if state["rules"] else "\n\n<i>No rules yet.</i>"),
+            Kb(rows + [[Btn("➕ New rule", "~u:new")], nav("~h:settings")]))
+
+
+async def run_rule(rule):
+    rule["last"] = time.time()
+    save_state()
+    msg = await app.send_message(OWNER, f"⏱ <b>Scheduled</b> · {esc(rule['name'])}")
+    await add(msg, f"⏱ {rule['name']}",
+              lambda: rclone("copy", rule["src"], rule["dst"], status=Status(msg, "Scheduled", "🔁 <b>Syncing</b>"), flags=("--update",)),
+              card=msg, meta={"type": "scheduled copy", "source": rule["src"], "dest": rule["dst"]})
+
+
+async def scheduler():
+    while True:
+        await asyncio.sleep(30)
+        for r in list(state["rules"]):
+            try:
+                name = f"⏱ {r['name']}"
+                busy_ = any(t["name"] == name and t["state"] in ("queued", "running", "paused") for t in tasks.values())
+                if r["on"] and not busy_ and time.time() - r["last"] >= r["every"] * 60:
+                    await run_rule(r)
+            except Exception as e:
+                log.error("rule %s: %s", r.get("id"), str(e)[-150:])
+
+
+@app.on_inline_query()
+async def inline(_, iq):
+    art = lambda title, desc="": InlineQueryResultArticle(
+        title=title, description=desc, input_message_content=InputTextMessageContent(esc(title), parse_mode=ParseMode.HTML))
+    if iq.from_user.id != OWNER:
+        return await iq.answer([], cache_time=1)
+    text = iq.query.strip()
+    if not IDX["count"]:
+        return await iq.answer([art("Index is still being built", "Try again in a minute")], cache_time=1, is_personal=True)
+    remotes = list(TYPES) or list(await remote_types())
+    words, ext, mn, mx, only = parse_query(text, remotes)
+    if not (words or ext):
+        return await iq.answer([art("Type to search your files", "Add ext:pdf or min:10m to filter")], cache_time=1, is_personal=True)
+    rows = await asyncio.to_thread(idx_query, words, ext, mn, mx, only, 30)
+    res = [InlineQueryResultArticle(
+        id=str(i), title=f"{icon_for(p)} {p.rsplit('/', 1)[-1]}", description=f"{human(sz)} · {acct(r)}",
+        input_message_content=InputTextMessageContent(
+            f"{icon_for(p)} <b>{esc(p.rsplit('/', 1)[-1])}</b>\n{human(sz)} · {esc(acct(r))}\n<code>{esc(p)}</code>", parse_mode=ParseMode.HTML),
+        reply_markup=Kb([[Btn("📂 Open in bot", url=f"https://t.me/{BOT['name']}?start=f{i}")]])) for i, r, p, sz in rows]
+    await iq.answer(res or [art("No matches", "Try fewer words")], cache_time=2, is_personal=True)
 
 
 async def do_tsearch(m, query):
@@ -1250,6 +1438,15 @@ async def handle_ask(m, kind, data):
     try:
         if kind == "search":
             return await do_search(m, text)
+        if kind == "rulesrc":
+            await run("rclone", "lsf", "--max-depth", "1", "--", text)
+            ask[cid] = ("ruledst", text)
+            return await m.reply("📤 Now send the destination folder, for example <code>mega1:Backup</code>")
+        if kind == "ruledst":
+            await run("rclone", "mkdir", "--", text)
+            DRAFT[cid] = {"src": data, "dst": text}
+            return await m.reply("🔁 How often should it run?", reply_markup=Kb([[Btn("Every hour", "~u:mk:60"), Btn("Every 6 hours", "~u:mk:360")],
+                                                                                [Btn("Every 12 hours", "~u:mk:720"), Btn("Every day", "~u:mk:1440")]]))
         if kind == "tsearch":
             return await do_tsearch(m, text)
         if kind == "magnet":
@@ -1402,6 +1599,9 @@ async def ui_inner(q):
             cur_sel = set(remotes) if state["search_sel"] is None else set(state["search_sel"])
             cur_sel ^= {r}
             state["search_sel"] = None if cur_sel >= set(remotes) else sorted(cur_sel & set(remotes))
+        elif act == "scan":
+            asyncio.create_task(build_index())
+            return "Scanning your clouds. Instant search updates when it finishes"
         elif act == "go":
             ask[msg.chat.id] = ("search", None)
             return await msg.reply("🔎 Send the words to search for.")
@@ -1409,6 +1609,40 @@ async def ui_inner(q):
             return await do_search(msg, state["recent"][int(r)])
         save_state()
         return await show(*await screen("search", msg.chat.id))
+    if kind == "u":
+        act, _, rid = rest.partition(":")
+        if act == "new":
+            ask[msg.chat.id] = ("rulesrc", None)
+            return await msg.reply("📥 Send the source folder, for example <code>gdrive:Photos</code>")
+        if act == "mk":
+            d = DRAFT.pop(msg.chat.id, None)
+            if not d:
+                return "Start again with ➕ New rule"
+            state["rule_seq"] += 1
+            nm = lambda x: acct(x.split(":", 1)[0] + ":")
+            state["rules"].append({"id": state["rule_seq"], "name": f"{nm(d['src'])} → {nm(d['dst'])}", "src": d["src"],
+                                   "dst": d["dst"], "every": int(rid), "on": True, "last": time.time()})
+            save_state()
+            return await show(*rules_screen())
+        rule = next((x for x in state["rules"] if str(x["id"]) == rid), None)
+        if not rule:
+            return "Rule not found"
+        if act == "x":
+            await run_rule(rule)
+            return "Started"
+        if act == "d":
+            return await show(f"🗑 <b>Delete this rule?</b>\n<code>{esc(rule['name'])}</code>", Kb([[Btn("Yes, delete", f"~u:dy:{rid}"), Btn("Cancel", f"~u:r:{rid}")]]))
+        if act == "dy":
+            state["rules"].remove(rule)
+            save_state()
+            return await show(*rules_screen())
+        if act == "t":
+            rule["on"] = not rule["on"]
+        elif act == "i":
+            opts = list(INTERVALS)
+            rule["every"] = opts[(opts.index(rule["every"]) + 1) % len(opts)] if rule["every"] in opts else opts[0]
+        save_state()
+        return await show(rule_text(rule), rule_kb(rule))
     if kind == "r":
         k, _, pg = rest.partition(":")
         if k not in RES:
@@ -1498,6 +1732,8 @@ async def monitor():
     while True:
         await asyncio.sleep(60)
         try:
+            if time.time() - IDX["last"] > 21600 and not IDX["building"]:
+                asyncio.create_task(build_index())
             if time.time() - STORAGE["at"] > 600:
                 await storage_info(True)
             warn = []
@@ -1519,6 +1755,12 @@ async def monitor():
 async def help_(_, m):
     ask.pop(m.chat.id, None)
     GREET["name"] = (m.from_user.first_name if m.from_user else None) or "there"
+    arg = m.command[1] if len(m.command) > 1 else ""
+    if m.command[0] == "start" and re.fullmatch(r"f\d+", arg):
+        row = await asyncio.to_thread(idx_get, int(arg[1:]))
+        if row:
+            text, kb = await file_screen(join(row[0], row[1]))
+            return await m.reply(text, reply_markup=kb)
     if m.command[0] == "start":
         try:
             x = await m.reply("·", reply_markup=ReplyKeyboardRemove())
@@ -1785,8 +2027,12 @@ async def main():
     await restore()
     await app.start()
     await app.set_bot_commands([BotCommand("menu", "Open the main menu")])
-    workers = [asyncio.create_task(worker()) for _ in range(4)] + [asyncio.create_task(monitor())]
+    workers = [asyncio.create_task(worker()) for _ in range(4)] + [asyncio.create_task(monitor()), asyncio.create_task(scheduler())]
     await remote_types()
+    BOT["name"] = (await app.get_me()).username or ""
+    IDX["count"] = await asyncio.to_thread(idx_count)
+    IDX["last"] = os.path.getmtime(INDEX_DB) if IDX["count"] and os.path.exists(INDEX_DB) else 0
+    asyncio.create_task(build_index())
     asyncio.create_task(storage_info())
     print("Bot started")
     await idle()
