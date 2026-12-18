@@ -1,4 +1,4 @@
-import asyncio, contextvars, datetime, shlex, signal, sqlite3, time, xml.etree.ElementTree as ET, html, itertools, json, logging, os, re, shutil, tempfile, urllib.parse, urllib.request
+import asyncio, contextvars, copy, datetime, shlex, signal, sqlite3, time, xml.etree.ElementTree as ET, html, itertools, json, logging, os, re, shutil, tempfile, urllib.parse, urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = {"n_start": False, "n_done": True, "n_fail": True, "n_warn": 
 
 def load_state():
     d = {"names": {}, "emails": {}, "recent": [], "history": [], "stats": {"tasks": 0, "bytes": 0},
-         "last": None, "search_sel": None, "rules": [], "rule_seq": 0, "settings": dict(DEFAULT_SETTINGS)}
+         "last": None, "search_sel": None, "rules": [], "rule_seq": 0, "my_presets": {}, "enc_default": "Balanced", "settings": dict(DEFAULT_SETTINGS)}
     try:
         saved = json.load(open(STATE_FILE))
         d.update({k: v for k, v in saved.items() if k != "settings"})
@@ -188,6 +188,8 @@ def friendly(e):
 
 def describe(src):
     k, v = src[0], src[1]
+    if k == "held":
+        return "📥 Downloaded file (kept for testing)"
     if k == "msg":
         med = v.document or v.video or v.audio or v.voice or v.animation or v.photo
         name = getattr(med, "file_name", None) or ("photo" if v.photo else "file")
@@ -446,6 +448,7 @@ def files_in(folder):
 
 
 async def process(folder, ops, status):
+    stats = []
     if ops["ex"]:
         for _ in range(3):
             found = [f for f in files_in(folder) if f.lower().endswith(ARCH)]
@@ -455,7 +458,9 @@ async def process(folder, ops, status):
                 await status.set(f"📦 Extracting {esc(os.path.basename(p))}", True)
                 await run("7z", "x", "-y", f"-o{os.path.splitext(p)[0]}", f"-p{ops['pw'] or ''}", "--", p)
                 os.remove(p)
-    if ops["cv"] and not ops["mp3"]:
+    if ops["enc"] and not ops["mp3"]:
+        await encode_all(folder, ops["enc"], status, stats)
+    if ops["cv"] and not ops["mp3"] and not ops["enc"]:
         vids = [f for f in files_in(folder) if f.lower().endswith(VID)]
         for i, p in enumerate(vids, 1):
             await status.set(f"🗜 Compressing {i}/{len(vids)}: {esc(os.path.basename(p))}", True)
@@ -487,6 +492,7 @@ async def process(folder, ops, status):
             await status.set(f"✂️ Splitting {esc(os.path.basename(p))}", True)
             await run("split", "-b", "1900m", "-d", "-a", "3", p, p + ".part")
             os.remove(p)
+    return stats
 
 
 async def probe(path):
@@ -548,21 +554,34 @@ def dur(s):
 
 
 async def transfer(source, dests, msg, ops):
-    folder = tempfile.mkdtemp()
+    held = source[0] == "held"
+    folder = HOLD.pop(source[1])["folder"] if held else tempfile.mkdtemp()
+    keep = False
     t0 = time.time()
     try:
         status = Status(msg, "Transfer")
         tk = tasks.get(cur.get(None))
-        has_steps = any(ops[k] for k in ("ex", "cv", "mp3", "ar", "sp"))
+        test = bool(ops.get("enc") and ops["enc"].get("test"))
+        has_steps = any(ops[k] for k in ("ex", "enc", "cv", "mp3", "ar", "sp"))
         if tk is not None:
-            tk["stages"] = ["get"] + (["process"] if has_steps else []) + ["deliver"]
+            tk["stages"] = ["get"] + (["process"] if has_steps and not test else []) + (["test"] if test else ["deliver"])
             tk["stage"] = "get"
             tk["dests"] = [[label(d), "wait"] for d in dests]
-        await fetch(source, folder, status)
+            if test:
+                tk["hold_info"] = {"ops": copy.deepcopy(ops), "dests": list(dests)}
+        if not held:
+            await fetch(source, folder, status)
         t1 = time.time()
+        if test:
+            if await run_test(folder, ops, status, tk):
+                keep = True
+                return
+            ops = {**ops, "enc": {**ops["enc"], "test": False}}  # nothing to sample, so just do the job
+            if tk is not None:
+                tk["stages"] = ["get"] + (["process"] if has_steps else []) + ["deliver"]
         if tk is not None and has_steps:
             tk["stage"] = "process"
-        await process(folder, ops, status)
+        enc_stats = await process(folder, ops, status)
         t2 = time.time()
         if tk is not None:
             tk["stage"] = "deliver"
@@ -600,10 +619,19 @@ async def transfer(source, dests, msg, ops):
                         rows.append("🗑 Source deleted")
                 except Exception as e:
                     rows.append(f"ℹ️ Source not deleted · {friendly(e)}")
-        steps = [n for k, n in (("ex", "Extract"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split")) if ops[k]]
+        steps = [n for k, n in (("ex", "Extract"), ("enc", "Encode"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split")) if ops[k]]
+        enc_line = []
+        if enc_stats:
+            b_, a_ = sum(x["before"] for x in enc_stats), sum(x["after"] for x in enc_stats)
+            cnt = lambda k, v: sum(1 for x in enc_stats if x[k] == v)
+            kept, fit = sum(1 for x in enc_stats if x["kept"]), sum(1 for x in enc_stats if x.get("skipped"))
+            enc_line = [(f"🎞 {len(enc_stats)} video(s): {human(b_)} → {human(a_)} ({(a_ - b_) * 100 // b_:+d}%)" if b_ else f"🎞 {len(enc_stats)} video(s)"),
+                        f"   ↳ video {cnt('v', 'encoded')} encoded · {cnt('v', 'copied')} copied · audio {cnt('a', 'encoded')} encoded · {cnt('a', 'copied')} copied"
+                        + (f" · {kept} kept original (not smaller)" if kept else "") + (f" · {fit} already fit" if fit else "")]
         total = max(t3 - t0, 0.001)
         hm = lambda x: time.strftime("%H:%M", time.localtime(x))
-        report = [f"📥 <b>From</b> {esc(describe(source))}", *rows] + (["🛠 " + ", ".join(steps)] if steps else []) + [
+        src_desc = (tk or {}).get("meta", {}).get("source") or "Downloaded file" if held else describe(source)
+        report = [f"📥 <b>From</b> {esc(src_desc)}", *rows] + (["🛠 " + ", ".join(steps)] if steps else []) + enc_line + [
             f"📦 {len(files)} file(s) · {human(size)}",
             f"⏱ {dur(total)} · get {dur(t1 - t0)} · process {dur(t2 - t1)} · deliver {dur(t3 - t2)}",
             f"⚡ {human(size / total)}/s average · {hm(t0)} → {hm(t3)}"]
@@ -611,7 +639,8 @@ async def transfer(source, dests, msg, ops):
         if not any(r.startswith("✅") for r in rows):
             raise RuntimeError("All destinations failed")
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 STATE = {"queued": "Queued", "running": "Running", "paused": "Paused", "done": "Completed",
@@ -624,7 +653,7 @@ def busy():
 
 
 DST = {"wait": "⏳", "now": "🔄", "ok": "✅", "fail": "❌"}
-STAGES = {"get": "⬇️ Get", "process": "🛠 Process", "deliver": "⬆️ Deliver"}
+STAGES = {"get": "⬇️ Get", "process": "🛠 Process", "test": "🧪 Test", "deliver": "⬆️ Deliver"}
 
 
 def stage_line(t):
@@ -743,9 +772,267 @@ async def add(msg, name, make, card=None, meta=None):
     await queue.put((tid, make, msg))
 
 
+HOLD = {}
+SPEEDS = ["ultrafast", "veryfast", "faster", "fast", "medium", "slow", "slower"]
+CODEC = {"h264": ("libx264", "H.264", "h264"), "h265": ("libx265", "H.265", "hevc"),
+         "av1": ("libsvtav1", "AV1", "av1"), "vp9": ("libvpx-vp9", "VP9", "vp9")}
+AUDIO = {"aac96": "AAC 96k", "aac128": "AAC 128k", "aac192": "AAC 192k", "opus96": "Opus 96k", "opus128": "Opus 128k"}
+MODES = {"auto": "Auto", "encode": "Always encode", "copy": "Copy"}
+ENC_CYCLE = {"codec": list(CODEC), "crf": [18, 20, 23, 26, 28, 30, 32, 36, 38], "res": ["orig", 2160, 1440, 1080, 720, 480, 360],
+             "speed": list(range(7)), "audio": list(AUDIO), "ext": ["mp4", "mkv", "webm"], "fps": ["orig", 60, 30, 24], "subs": [True, False]}
+SAVE_KEYS = ["codec", "crf", "res", "speed", "audio", "ext", "fps", "subs", "vmode", "amode"]
+BASE_PRESETS = {  # CRF differs per codec for about the same quality
+    "Balanced": {"crf": {"h264": 23, "h265": 28, "av1": 32, "vp9": 31}, "res": "orig", "speed": 4, "audio": "aac128", "ext": "mp4", "subs": True},
+    "High quality": {"crf": {"h264": 18, "h265": 23, "av1": 26, "vp9": 24}, "res": "orig", "speed": 5, "audio": "aac192", "ext": "mp4", "subs": True},
+    "Small file": {"crf": {"h264": 28, "h265": 32, "av1": 38, "vp9": 36}, "res": 720, "speed": 4, "audio": "aac96", "ext": "mp4", "subs": True},
+    "Phone (720p)": {"crf": {"h264": 26, "h265": 30, "av1": 34, "vp9": 34}, "res": 720, "speed": 1, "audio": "aac128", "ext": "mp4", "subs": False},
+    "Web (VP9)": {"codec": "vp9", "crf": {"vp9": 31}, "res": "orig", "speed": 4, "audio": "opus96", "ext": "webm", "subs": False}}
+
+
+def apply_preset(e, name):
+    p = BASE_PRESETS.get(name)
+    if p:
+        p = dict(p)
+        codec, crfs = p.pop("codec", e["codec"]), p.pop("crf")
+        e.update(p)
+        e["codec"], e["crf"] = codec, crfs.get(codec, crfs["vp9"] if "vp9" in crfs else 23)
+    elif name in state["my_presets"]:
+        e.update(state["my_presets"][name])
+    else:
+        return e
+    e["preset"] = name
+    return e
+
+
+def new_enc():
+    e = {"codec": "h264", "crf": 23, "res": "orig", "speed": 4, "audio": "aac128", "ext": "mp4", "fps": "orig", "subs": True,
+         "vmode": "auto", "amode": "auto", "test": False, "preset": "Balanced"}
+    return apply_preset(e, state.get("enc_default", "Balanced"))
+
+
+def enc_fix(e):
+    e = dict(e)
+    if e["ext"] == "webm":
+        if e["codec"] in ("h264", "h265"):
+            e["ext"] = "mkv"
+        elif e["audio"].startswith("aac"):
+            e["audio"] = "opus128"
+    return e
+
+
+def enc_label(o):
+    e = o["enc"]
+    return "🎞 Encode" + (f": {CODEC[e['codec']][1]} · CRF {e['crf']}" + (" · 🧪 test" if e.get("test") else "") if e else "…")
+
+
+def enc_screen(st):
+    e = st["ops"]["enc"]
+    f = enc_fix(e)
+    note = f"\n⚠️ {CODEC[e['codec']][1]} cannot go in WebM, so MKV will be used." if f["ext"] != e["ext"] else ""
+    res = "Original" if e["res"] == "orig" else f"{e['res']}p"
+    fps = "Original" if e["fps"] == "orig" else f"{e['fps']} fps"
+    text = ("🎞 <b>Encode video</b>\n<i>Applies to every video in this transfer. Tap a setting to change it.</i>\n\n"
+            "📊 Lower CRF = better quality, bigger file. The preset picks the right CRF for each codec.\n"
+            "🔁 <b>Auto</b> copies video or audio that already match your settings, so nothing is re-encoded for no reason.\n"
+            "🧪 <b>Test first</b> encodes a 15 second sample and estimates the final size and time." + note)
+    c = lambda t, k: Btn(t, f"~e:{k}")
+    rows = [[c(f"⭐ Preset: {e['preset']}", "preset")],
+            [c(f"🎬 Codec: {CODEC[e['codec']][1]}", "codec"), c(f"📊 CRF {e['crf']}", "crf")],
+            [c(f"📐 Size: {res}", "res"), c(f"🚀 Speed: {SPEEDS[e['speed']]}", "speed")],
+            [c(f"🎞 {fps}", "fps"), c("💬 Subs: " + ("Keep" if e["subs"] else "Drop"), "subs")],
+            [c(f"🔊 {AUDIO[e['audio']]}", "audio"), c(f"📦 {e['ext'].upper()}", "ext")],
+            [c(f"🎬 Video: {MODES[e['vmode']]}", "vmode"), c(f"🔊 Audio: {MODES[e['amode']]}", "amode")],
+            [c("🧪 Test first: " + ("On" if e["test"] else "Off"), "test"), c("💾 Save preset", "save")]]
+    if e["preset"] != "Custom":
+        rows.append([c("📌 Set as default", "default")] + ([c("🗑 Delete preset", "delmy")] if e["preset"] in state["my_presets"] else []))
+    return text, Kb(rows + [[c("✅ Done", "back"), c("🚫 Don't encode", "off")]])
+
+
+async def probe_full(path):
+    try:
+        d = jparse(await run("ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-show_format", path))
+    except Exception:
+        return None
+    v = next((s for s in d["streams"] if s.get("codec_type") == "video"), None)
+    a = next((s for s in d["streams"] if s.get("codec_type") == "audio"), None)
+    br = lambda s: int((s or {}).get("bit_rate") or 0)
+    fbr, ab = int(d.get("format", {}).get("bit_rate") or 0), br(a)
+
+    def fps(x):
+        n, _, m = (x or "0/1").partition("/")
+        try:
+            return float(n) / float(m or 1)
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+    return {"dur": float(d.get("format", {}).get("duration") or 0),
+            "v": {"codec": v["codec_name"], "h": v.get("height", 0), "fps": fps(v.get("avg_frame_rate")), "br": br(v) or max(0, fbr - ab)} if v else None,
+            "a": {"codec": a["codec_name"], "br": ab} if a else None}
+
+
+def efficient_rate(h, codec):  # about how many bits per second still counts as "already small"
+    base = 20e6 if h >= 2000 else 12e6 if h >= 1400 else 6e6 if h >= 1000 else 3.5e6 if h >= 700 else 1.8e6 if h >= 450 else 1.2e6
+    return base * {"h264": 1.0, "h265": 0.6, "av1": 0.5, "vp9": 0.65}[codec]
+
+
+def plan(info, e):
+    f = enc_fix(e)
+    v, a = (info or {}).get("v"), (info or {}).get("a")
+    vcopy = acopy = False
+    why_v = f"encode → {CODEC[f['codec']][1]} CRF {f['crf']}"
+    if v and f["vmode"] != "encode":
+        same = v["codec"] == CODEC[f["codec"]][2]
+        fits = (f["res"] == "orig" or v["h"] <= int(f["res"])) and (f["fps"] == "orig" or v["fps"] <= float(f["fps"]) + 0.5)
+        small = v["br"] and v["br"] <= efficient_rate(v["h"], f["codec"])
+        if f["vmode"] == "copy" or (same and fits and small):
+            vcopy, why_v = True, f"copy · already {CODEC[f['codec']][1] if same else v['codec']}" + (f" at {v['br'] / 1e6:.1f} Mbps" if v["br"] else "")
+    if vcopy and f["ext"] == "webm" and v["codec"] not in ("vp9", "av1", "vp8"):
+        f["ext"] = "mkv"
+    why_a = f"encode → {AUDIO[f['audio']]}"
+    if a and f["amode"] != "encode":
+        want = "aac" if f["audio"].startswith("aac") else "opus"
+        target = int("".join(ch for ch in f["audio"] if ch.isdigit())) * 1000
+        ok = a["codec"] == want and (not a["br"] or a["br"] <= target * 1.1)  # unknown bitrate counts as fine
+        if f["amode"] == "copy" or ok:
+            acopy, why_a = True, f"copy · already {a['codec'].upper()}"
+    if acopy and f["ext"] == "webm" and a["codec"] not in ("opus", "vorbis"):
+        f["ext"] = "mkv"
+    if acopy and f["ext"] == "mp4" and a["codec"] not in ("aac", "mp3", "ac3", "eac3", "alac"):
+        acopy, why_a = False, f"encode → {AUDIO[f['audio']]} (MP4 cannot hold {a['codec']})"
+    return {"f": f, "vcopy": vcopy, "acopy": acopy, "why_v": why_v, "why_a": why_a if a else "no audio",
+            "same_box": bool(info) and vcopy and (acopy or not a) and f["subs"]}
+
+
+def enc_cmd(p, out, pl, info, ss=None, t=None):
+    e = pl["f"]
+    crf, sp = str(e["crf"]), e["speed"]
+    vf = (["scale=-2:'min(%s,ih)'" % e["res"]] if e["res"] != "orig" else []) + ([f"fps={e['fps']}"] if e["fps"] != "orig" else [])
+    if pl["vcopy"]:
+        video = ["-c:v", "copy"] + (["-tag:v", "hvc1"] if info and info["v"]["codec"] == "hevc" and e["ext"] == "mp4" else [])
+        vf = []
+    else:
+        video = {"h264": ["-c:v", "libx264", "-crf", crf, "-preset", SPEEDS[sp], "-pix_fmt", "yuv420p"],
+                 "h265": ["-c:v", "libx265", "-crf", crf, "-preset", SPEEDS[sp], "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-x265-params", "log-level=error"],
+                 "av1": ["-c:v", "libsvtav1", "-crf", crf, "-preset", str([12, 10, 8, 7, 6, 4, 2][sp]), "-pix_fmt", "yuv420p"],
+                 "vp9": ["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-cpu-used", str([5, 4, 3, 2, 2, 1, 0][sp]), "-row-mt", "1", "-pix_fmt", "yuv420p"]}[e["codec"]]
+    a = e["audio"]
+    audio = ["-c:a", "copy"] if pl["acopy"] else ["-c:a", "aac" if a.startswith("aac") else "libopus", "-b:a", re.sub(r"\D", "", a) + "k"]
+    maps = ["-map", "0:v:0", "-map", "0:a?"]
+    if e["subs"] and e["ext"] != "webm":
+        maps += ["-map", "0:s?", "-c:s", "mov_text" if e["ext"] == "mp4" else "copy"]
+    return (["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats"] + (["-ss", str(ss), "-t", str(t)] if ss is not None else [])
+            + ["-i", p] + maps + (["-vf", ",".join(vf)] if vf else []) + video + audio + (["-movflags", "+faststart"] if e["ext"] == "mp4" else []) + [out])
+
+
+async def ffmpeg_run(cmd, duration, status, head, tail=""):
+    p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                                             stdin=asyncio.subprocess.DEVNULL)
+    track(p)
+    pos, speed, err = 0.0, 0.0, []
+    try:
+        async for line in p.stdout:
+            t = line.decode(errors="replace").strip()
+            if t.startswith(("out_time_us=", "out_time_ms=")):
+                try:
+                    pos = int(t.split("=", 1)[1]) / 1_000_000
+                except ValueError:
+                    pass
+            elif t.startswith("speed="):
+                try:
+                    speed = float(t.split("=", 1)[1].rstrip("x ") or 0)
+                except ValueError:
+                    speed = 0.0
+            elif t.startswith("progress="):
+                if duration:
+                    eta = (duration - pos) / speed if speed else None
+                    await status.set(prog_block(head, min(99, int(pos * 100 / duration)), eta=eta,
+                                                tail=tail + (f"\n🚀 {speed:.1f}x realtime" if speed else "")))
+            elif t and not re.match(r"^[a-z_0-9]+=", t):
+                err.append(t)
+        await p.wait()
+    finally:
+        track(p, False)
+        if p.returncode is None:
+            p.kill()
+    if p.returncode:
+        raise RuntimeError("\n".join(err[-4:]) or "ffmpeg failed")
+
+
+async def encode_all(folder, e, status, stats):
+    vids = [x for x in files_in(folder) if x.lower().endswith(VID)]
+    for i, p in enumerate(vids, 1):
+        info = await probe_full(p)
+        pl = plan(info, e)
+        f, before = pl["f"], os.path.getsize(p)
+        entry = {"name": os.path.basename(p), "before": before, "v": "copied" if pl["vcopy"] else "encoded",
+                 "a": "copied" if pl["acopy"] else "encoded", "kept": False}
+        if pl["same_box"] and p.lower().endswith("." + f["ext"]):
+            stats.append({**entry, "after": before, "v": "kept", "a": "kept", "skipped": True})
+            continue
+        base = os.path.splitext(p)[0]
+        out = base + ".enc." + f["ext"]
+        head = "📦 <b>Remuxing</b>" if pl["vcopy"] and pl["acopy"] else "🎞 <b>Encoding</b>"
+        tail = (f"📄 <code>{esc(os.path.basename(p))}</code>\n🗂 Video {i} of {len(vids)}\n🎬 Video: {esc(pl['why_v'])}\n🔊 Audio: {esc(pl['why_a'])}")
+        await ffmpeg_run(enc_cmd(p, out, pl, info), (info or {}).get("dur", 0), status, head, tail)
+        after = os.path.getsize(out)
+        if not pl["vcopy"] and after >= before:  # never make it bigger
+            os.remove(out)
+            entry.update(after=before, kept=True)
+        else:
+            os.remove(p)
+            os.rename(out, base + "." + f["ext"])
+            entry["after"] = after
+        stats.append(entry)
+
+
+async def run_test(folder, ops, status, tk):
+    tid = cur.get(None)
+    if tk is not None:
+        tk["stage"] = "test"
+    await process(folder, {**ops, "enc": None, "cv": False, "mp3": False, "ar": False, "sp": False}, status)
+    vids = [x for x in files_in(folder) if x.lower().endswith(VID)]
+    if not vids:
+        return False
+    e = ops["enc"]
+    infos = [await probe_full(x) for x in vids]
+    pl = plan(infos[0], e)
+    if not infos[0] or not infos[0]["dur"] or (pl["vcopy"] and pl["acopy"]):
+        return False
+    dur_, length = infos[0]["dur"], min(15, infos[0]["dur"])
+    start = round(max(0, min(dur_ * 0.3, dur_ - length)), 1)
+    tmp = tempfile.mkdtemp()
+    try:
+        out = os.path.join(tmp, "sample." + pl["f"]["ext"])
+        t_a = time.time()
+        await ffmpeg_run(enc_cmd(vids[0], out, pl, infos[0], ss=start, t=length), length, status, "🧪 <b>Test sample</b>",
+                         f"📄 <code>{esc(os.path.basename(vids[0]))}</code>\n🎬 Video: {esc(pl['why_v'])}")
+        took = max(time.time() - t_a, 0.1)
+        sz, speed = os.path.getsize(out), length / took
+        equiv = os.path.getsize(vids[0]) * length / infos[0]["dur"]
+        ratio = sz / equiv if equiv else 1
+        total_b = sum(os.path.getsize(x) for x in vids)
+        est_size = total_b * ratio
+        est_time = sum((i_ or {}).get("dur", 0) for i_ in infos) / speed
+        cap = (f"🧪 Sample: {CODEC[pl['f']['codec']][1]} CRF {pl['f']['crf']}, {length:.0f} s from the middle\n"
+               f"Estimate for all: ~{human(est_size)} ({(est_size - total_b) * 100 // total_b:+.0f}%) · ~{dur(est_time)} at {speed:.1f}x")
+        if pl["f"]["ext"] == "mp4":
+            w, h = (await probe(out))[1:]
+            await app.send_video(OWNER, out, caption=cap, duration=int(length), width=w, height=h, supports_streaming=True)
+        else:
+            await app.send_document(OWNER, out, caption=cap)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    HOLD[tid] = {"folder": folder, "at": time.time()}
+    if tk is not None:
+        tk["hold"] = tid
+    set_result(f"🧪 <b>Test result</b> ({length:.0f} s sample sent to this chat)\n📦 Estimated size: <b>~{human(est_size)}</b> "
+               f"(from {human(total_b)}, {(est_size - total_b) * 100 // total_b:+.0f}%)\n⏱ Estimated time: <b>~{dur(est_time)}</b> at {speed:.1f}x realtime\n"
+               "<i>Rough estimate: busy scenes take longer and make bigger files.</i>\n\nHappy with it? Tap <b>Encode all</b>.")
+    return True
+
+
 def new_ops(**kw):
     return {"ex": False, "ar": False, "cv": False, "mp3": False, "sp": False, "del": False,
-            "pw": None, "cap": None, **kw}
+            "pw": None, "cap": None, "enc": None, **kw}
 
 
 OPS = [("ex", "📦 Extract archives"), ("ar", "📚 Zip everything"), ("cv", "🗜 Compress video"),
@@ -753,7 +1040,7 @@ OPS = [("ex", "📦 Extract archives"), ("ar", "📚 Zip everything"), ("cv", "�
 
 
 def active(o):
-    return sum(1 for k in ("ex", "ar", "cv", "mp3", "sp", "del") if o[k]) + bool(o["pw"]) + bool(o["cap"])
+    return sum(1 for k in ("ex", "ar", "cv", "mp3", "sp", "del") if o[k]) + bool(o["pw"]) + bool(o["cap"]) + bool(o["enc"])
 
 
 def dest_kb(st):
@@ -767,6 +1054,7 @@ def ops_kb(st):
     o = st["ops"]
     rows = [[Btn(("✅ " if o[k] else "⬜ ") + text, f"~o:{k}")] for k, text in OPS
             if k != "del" or st["src"][0] == "cloud"]
+    rows.append([Btn(enc_label(o), "~e:open")])
     rows.append([Btn(("✅ " if o["pw"] else "🔐 ") + "Password…", "~o:pw"),
                  Btn(("✅ " if o["cap"] else "✍️ ") + "Caption…", "~o:cap")])
     rows.append([Btn("⬅ Back", "~o:back")])
@@ -947,12 +1235,13 @@ async def screen(name, chat_id):
         sel = state["search_sel"]
         rows = [[Btn(("☑ " if sel is None else "☐ ") + "All clouds", "~s:all")]]
         rows += [[Btn(("☑ " if sel is None or r in sel else "☐ ") + bl(r), f"~s:t:{r}")] for r in remotes]
-        rows += [[Btn("🕘 " + q[:30], f"~s:r:{i}")] for i, q in enumerate(state["recent"][:3])]
+        rows += [[Btn("🕘 " + q[:30], switch_inline_query_current_chat=q[:60])] for q in state["recent"][:3]]
         idxline = (f"⚡ Index: {IDX['count']:,} files · updated {time.strftime('%H:%M', time.localtime(IDX['last']))}" if IDX["count"]
                    else "⏳ Index not ready yet") + (" · scanning…" if IDX["building"] else "")
-        return (f"🔎 <b>Search Files</b>\n<i>Search in:</i>\n\n{idxline}\n💡 Tip: add <code>ext:pdf</code> <code>min:10m</code> to filter."
-                + (f"\n⌨️ Or type <code>@{BOT['name']} words</code> in the message box for live results." if BOT["name"] else ""),
-                Kb(rows + [[Btn("🔎 Search", "~s:go"), Btn("🔄 Re-scan", "~s:scan")], nav()]))
+        return (f"🔎 <b>Search Files</b>\n<i>Tap <b>Search as you type</b>, then type your words. Results update live.</i>\n\n"
+                f"<i>Search in:</i>\n{idxline}\n💡 Add <code>ext:pdf</code> <code>min:10m</code> to filter.",
+                Kb([[Btn("🔎 Search as you type", switch_inline_query_current_chat="")]] + rows
+                   + [[Btn("⌨️ Type instead", "~s:go"), Btn("🔄 Re-scan", "~s:scan")], nav()]))
     if name in ("clouds", "files"):
         types = await remote_types()
         if time.time() - STORAGE["at"] > 300:
@@ -1026,17 +1315,17 @@ async def screen(name, chat_id):
     return HELP, Kb([nav()])
 
 
-async def choose(msg, source, preset=None):
+async def choose(msg, source, preset=None, ops=None, sel=None):
     remotes = list(await remote_types())
-    ops = new_ops(**{"del": state["settings"]["auto_del"] and source[0] == "cloud", **(preset or {})})
-    st = {"src": source, "opts": ["tg", "me"] + remotes, "sel": set(), "ops": ops}
+    ops = ops if ops is not None else new_ops(**{"del": state["settings"]["auto_del"] and source[0] == "cloud", **(preset or {})})
+    st = {"src": source, "opts": ["tg", "me"] + remotes, "sel": set(sel or []), "ops": ops}
     menu = await msg.reply(review_text(st), reply_markup=dest_kb(st), quote=True)
     pending[menu.id] = st
 
 
 def review_text(st):
     o = st["ops"]
-    steps = [n for k, n in (("ex", "Extract"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split"), ("del", "Delete source")) if o[k]]
+    steps = [n for k, n in (("ex", "Extract"), ("enc", "Encode"), ("cv", "Compress"), ("mp3", "MP3"), ("ar", "Zip"), ("sp", "Split"), ("del", "Delete source")) if o[k]]
     dests = ", ".join(esc(label(d)) for d in st["opts"] if d in st["sel"]) or "<i>none yet</i>"
     return (f"📤 <b>Review transfer</b>\n{esc(describe(st['src']))}\n\n📤 <b>To:</b> {dests}"
             + (f"\n🛠 <b>Steps:</b> {', '.join(steps)}" if steps else "") + "\n\n<i>Pick destinations, then press Start.</i>")
@@ -1141,7 +1430,7 @@ def results_view(k, page):
     for p, _ in found:
         by[bl(p.split(":", 1)[0] + ":")] = by.get(bl(p.split(":", 1)[0] + ":"), 0) + 1
     return (f"🔎 <b>{len(found)} result(s)</b> for <code>{esc(r['q'][:40])}</code>\n<i>" + " · ".join(f"{esc(n)} {c}" for n, c in by.items()) + "</i>" + (f"\n{esc(r['note'])}" if r.get("note") else ""),
-            Kb(rows + [row, [Btn("🔎 New search", "~h:search"), Btn("🏠 Menu", "~h:home")]]))
+            Kb(rows + [row, [Btn("🔎 New search", switch_inline_query_current_chat=""), Btn("🏠 Menu", "~h:home")]]))
 
 
 INDEX_DB = os.environ.get("INDEX_DB", "/content/index.db" if os.path.isdir("/content") else "index.db")
@@ -1369,6 +1658,9 @@ async def inline(_, iq):
     words, ext, mn, mx, only = parse_query(text, remotes)
     if not (words or ext):
         return await iq.answer([art("Type to search your files", "Add ext:pdf or min:10m to filter")], cache_time=1, is_personal=True)
+    sel = state["search_sel"]
+    if not only and sel is not None:
+        only = [r for r in remotes if r in sel]
     rows = await asyncio.to_thread(idx_query, words, ext, mn, mx, only, 30)
     res = [InlineQueryResultArticle(
         id=str(i), title=f"{icon_for(p)} {p.rsplit('/', 1)[-1]}", description=f"{human(sz)} · {acct(r)}",
@@ -1477,6 +1769,19 @@ async def handle_ask(m, kind, data):
             state["names"][data] = text[:30]
             save_state()
             return asyncio.create_task(flash(cid, f"✅ Renamed to {esc(text[:30])}"))
+        if kind == "savepreset":
+            st = pending.get(data)
+            e = st["ops"]["enc"] if st else None
+            if not e:
+                return await m.reply("That menu expired. Send the file again")
+            if text[:24] in BASE_PRESETS:
+                return await m.reply("Pick a different name")
+            state["my_presets"][text[:24]] = {k: e[k] for k in SAVE_KEYS}
+            e["preset"] = text[:24]
+            save_state()
+            t_, kb_ = enc_screen(st)
+            await app.edit_message_text(cid, data, t_, reply_markup=kb_)
+            return asyncio.create_task(flash(cid, f"✅ Saved preset {esc(text[:24])}"))
         if kind == "newname":
             existing = (await run("rclone", "listremotes")).split()
             rid = new_rid(text, existing)
@@ -1512,7 +1817,9 @@ def task_kb(i, t):
         row.append(Btn("▶ Resume", f"~t:{i}:r"))
     if s in ("failed", "cancelled", "done"):
         row += [Btn("🔁 Retry", f"~t:{i}:t"), Btn("🗑 Remove", f"~t:{i}:d")]
-    return Kb([row, [Btn("🔄 Refresh", f"~t:{i}"), Btn("📄 Details", f"~t:{i}:i"), Btn("📋 Tasks", "~h:tasks")]])
+    top = ([[Btn("▶ Encode all", f"~k:go:{i}"), Btn("⚙️ Change settings", f"~k:set:{i}")], [Btn("🗑 Discard sample", f"~k:del:{i}")]]
+           if t.get("hold") in HOLD else [])
+    return Kb(top + [row, [Btn("🔄 Refresh", f"~t:{i}"), Btn("📄 Details", f"~t:{i}:i"), Btn("📋 Tasks", "~h:tasks")]])
 
 
 async def ui_inner(q):
@@ -1695,6 +2002,78 @@ async def ui_inner(q):
             return await show(details_text(i, t), Kb([[Btn("⬅ Back", f"~t:{i}")] + nav()]))
         await asyncio.sleep(0.5)
         return await show(card_text(i, t), task_kb(i, t))
+    if kind == "e":
+        st = pending.get(msg.id)
+        if not st or "ops" not in st:
+            return "Expired. Send it again"
+        head = "🛠 <b>Options</b>\n<i>Tick what should happen before delivery.</i>"
+        e = st["ops"]["enc"]
+        if rest == "open":
+            if not e:
+                st["ops"]["enc"] = new_enc()
+            return await show(*enc_screen(st))
+        if rest == "back":
+            return await show(head, ops_kb(st))
+        if rest == "off":
+            st["ops"]["enc"] = None
+            return await show(head, ops_kb(st))
+        if not e:
+            return "Open Encode first"
+        if rest == "preset":
+            names = list(BASE_PRESETS) + list(state["my_presets"])
+            i = names.index(e["preset"]) if e["preset"] in names else -1
+            apply_preset(e, names[(i + 1) % len(names)])
+        elif rest == "codec":
+            opts = ENC_CYCLE["codec"]
+            e["codec"] = opts[(opts.index(e["codec"]) + 1) % len(opts)]
+            if e["preset"] in BASE_PRESETS and "codec" not in BASE_PRESETS[e["preset"]]:
+                apply_preset(e, e["preset"])
+            else:
+                e["crf"], e["preset"] = BASE_PRESETS["Balanced"]["crf"][e["codec"]], "Custom"
+        elif rest in ("vmode", "amode"):
+            opts = list(MODES)
+            e[rest] = opts[(opts.index(e[rest]) + 1) % len(opts)]
+        elif rest == "test":
+            e["test"] = not e["test"]
+        elif rest == "save":
+            ask[msg.chat.id] = ("savepreset", msg.id)
+            return await msg.reply("💾 Send a name for this preset.")
+        elif rest == "default":
+            state["enc_default"] = e["preset"]
+            save_state()
+            return "Default preset set"
+        elif rest == "delmy":
+            state["my_presets"].pop(e["preset"], None)
+            e["preset"] = "Custom"
+            save_state()
+        elif rest in ENC_CYCLE:
+            opts = ENC_CYCLE[rest]
+            e[rest] = opts[(opts.index(e[rest]) + 1) % len(opts)] if e[rest] in opts else opts[0]
+            e["preset"] = "Custom"
+        return await show(*enc_screen(st))
+    if kind == "k":
+        act, _, i = rest.partition(":")
+        t = tasks.get(int(i))
+        hid = t.get("hold") if t else None
+        h = HOLD.get(hid)
+        if not t or not h:
+            return "That test has expired. Start again"
+        if act == "del":
+            shutil.rmtree(h["folder"], ignore_errors=True)
+            HOLD.pop(hid, None)
+            t["hold"] = None
+            await refresh(int(i))
+            return "Discarded"
+        ops2 = copy.deepcopy(t["hold_info"]["ops"])
+        ops2["ex"] = False
+        ops2["enc"]["test"] = False
+        dests = t["hold_info"]["dests"]
+        if act == "set":
+            return await choose(msg, ("held", hid), ops=ops2, sel=dests)
+        t["hold"] = None
+        await add(msg, t["name"].replace("🧪 Test · ", ""), lambda: transfer(("held", hid), dests, msg, ops2), meta=t.get("meta"))
+        await refresh(int(i))
+        return "Started"
     if kind == "o":
         st = pending.get(msg.id)
         if not st or "ops" not in st:
@@ -1732,6 +2111,10 @@ async def monitor():
     while True:
         await asyncio.sleep(60)
         try:
+            for k_, h_ in list(HOLD.items()):
+                if time.time() - h_["at"] > 3600:
+                    shutil.rmtree(h_["folder"], ignore_errors=True)
+                    HOLD.pop(k_, None)
             if time.time() - IDX["last"] > 21600 and not IDX["building"]:
                 asyncio.create_task(build_index())
             if time.time() - STORAGE["at"] > 600:
@@ -1913,6 +2296,21 @@ async def accounts(_, m):
 
 @app.on_message(mine & (filters.media | filters.text))
 async def incoming(_, m):
+    if m.via_bot and m.reply_markup:  # a result picked from live search: open that file right away
+        try:
+            url = m.reply_markup.inline_keyboard[0][0].url or ""
+            mt = re.search(r"start=f(\d+)", url)
+            row = await asyncio.to_thread(idx_get, int(mt.group(1))) if mt else None
+            if row:
+                text, kb = await file_screen(join(row[0], row[1]))
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+                return await app.send_message(m.chat.id, text, reply_markup=kb)
+        except Exception as e:
+            log.error("via-bot open failed: %s", str(e)[-150:])
+        return
     if m.text in SHORT:
         ask.pop(m.chat.id, None)
         text, kb = await screen(SHORT[m.text], m.chat.id)
@@ -2015,7 +2413,7 @@ async def picked(_, q):
             return await q.answer("Pick at least one", show_alert=True)
         pending.pop(q.message.id)
         dests = [d for d in st["opts"] if d in st["sel"]]
-        return await add(q.message, f"{describe(st['src'])} → {', '.join(label(d) for d in dests)}",
+        return await add(q.message, f"{'🧪 Test · ' if st['ops']['enc'] and st['ops']['enc'].get('test') else ''}{describe(st['src'])} → {', '.join(label(d) for d in dests)}",
                          lambda: transfer(st["src"], dests, q.message, st["ops"]), card=q.message,
                          meta={"type": "transfer", "source": describe(st["src"]), "dest": ", ".join(label(d) for d in dests)})
     st["sel"] ^= {q.data}
