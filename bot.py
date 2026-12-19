@@ -37,10 +37,16 @@ logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(m
                     handlers=[logging.FileHandler(LOGFILE), logging.StreamHandler()])
 log = logging.getLogger("bot")
 log.setLevel(logging.INFO)
+hb = logging.getLogger("hb")  # quiet breadcrumbs: written to the log file only
+hb.setLevel(logging.INFO)
+hb.propagate = False
+hb.addHandler(next(h for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)))
+LOW = ["nice", "-n", "10"] if shutil.which("nice") else []  # keeps the notebook responsive during heavy work
+SAFE_FLAGS = ["--transfers", "2", "--checkers", "4", "--buffer-size", "8M"]
 STARTED = time.time()
 STATE_FILE = os.environ.get("STATE_FILE", "/content/state.json" if os.path.isdir("/content") else "state.json")
 DEFAULT_SETTINGS = {"n_start": False, "n_done": True, "n_fail": True, "n_warn": True,
-                    "retries": RETRIES, "conc": MAX_TASKS, "auto_del": False, "bw": ""}
+                    "retries": RETRIES, "conc": MAX_TASKS, "auto_del": False, "bw": "", "safe": True}
 
 
 def load_state():
@@ -104,7 +110,7 @@ def track(p, add=True):
 
 async def run(*cmd, cwd=None):
     p = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        *LOW, *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         stdin=asyncio.subprocess.DEVNULL, cwd=cwd)
     track(p)
     try:
@@ -263,7 +269,7 @@ def set_result(text):
 
 async def rclone(sub, *paths, status=None, flags=()):
     p = await asyncio.create_subprocess_exec(
-        "rclone", sub, "--use-json-log", "--stats", "3s", *flags,
+        *LOW, "rclone", sub, "--use-json-log", "--stats", "3s", *flags, *(SAFE_FLAGS if state["settings"]["safe"] else []),
         *(["--bwlimit", state["settings"]["bw"] or BW] if (state["settings"]["bw"] or BW) else []), "--", *paths,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     errors = []
@@ -291,7 +297,7 @@ async def rclone(sub, *paths, status=None, flags=()):
 
 async def aria(url, folder, status):
     p = await asyncio.create_subprocess_exec(
-        "aria2c", "-x8", "--summary-interval=2", "--show-console-readout=false", "--console-log-level=warn",
+        *LOW, "aria2c", *(("-x4", "-s4") if state["settings"]["safe"] else ("-x8",)), "--summary-interval=2", "--show-console-readout=false", "--console-log-level=warn",
         "-d", folder, "--", url, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         stdin=asyncio.subprocess.DEVNULL)
     track(p)
@@ -315,7 +321,7 @@ async def aria(url, folder, status):
 
 async def ytdlp(url, folder, args, status):
     p = await asyncio.create_subprocess_exec(
-        "yt-dlp", "--newline", "--no-playlist", *cookie_args(), *args, "-o", f"{folder}/%(title).100s.%(ext)s", "--", url,
+        *LOW, "yt-dlp", "--newline", "--no-playlist", *cookie_args(), *args, "-o", f"{folder}/%(title).100s.%(ext)s", "--", url,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     track(p)
     out = []
@@ -351,6 +357,13 @@ def torznab(q):
 BACKUP_DIR = "gdrive:CloudsCourier/"
 
 
+async def push_log():
+    try:
+        await run("rclone", "copyto", LOGFILE, BACKUP_DIR + "bot.log")
+    except Exception:
+        pass
+
+
 async def backup():
     if not PASS:
         return "Not backed up: add the CONF_PASS secret"
@@ -373,7 +386,7 @@ async def restore():
             shutil.copy("/tmp/r.dec", local)
             print("Restored", name)
         except Exception as e:
-            print("No backup restored for", name, str(e)[-100:])
+            print(f"ℹ️ No saved backup found for {name} yet")
     state.clear()
     state.update(load_state())
 
@@ -752,6 +765,9 @@ async def worker():
                     t["state"] = "running"
         t["ended"] = time.time()
         log.info("task %s %s", tid, t["state"])
+        hb.info("after task %s: ram_free=%s disk_free=%s load=%.1f", tid, human(meminfo()["MemAvailable"]),
+                human(shutil.disk_usage("/").free), os.getloadavg()[0])
+        asyncio.create_task(push_log())
         state["history"] = (state["history"] + [{"id": tid, "name": t["name"][:80], "state": t["state"],
                                                  "at": time.strftime("%d %b %H:%M"), "dur": int(t["ended"] - t["started"])}])[-50:]
         state["stats"]["tasks"] += 1
@@ -924,7 +940,7 @@ def enc_cmd(p, out, pl, info, ss=None, t=None):
 
 
 async def ffmpeg_run(cmd, duration, status, head, tail=""):
-    p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    p = await asyncio.create_subprocess_exec(*LOW, *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                                              stdin=asyncio.subprocess.DEVNULL)
     track(p)
     pos, speed, err = 0.0, 0.0, []
@@ -1299,6 +1315,7 @@ async def screen(name, chat_id):
                     [Btn(f"🧵 Concurrent tasks: {s['conc']}", "~g:conc")], [Btn(f"♻️ Auto-retry: {s['retries']}x", "~g:retries")],
                     [Btn("🗑 Auto-delete source: " + ("On" if s["auto_del"] else "Off"), "~g:auto_del")],
                     [Btn("🚦 Bandwidth: " + (s["bw"] + "B/s" if s["bw"] else "No limit"), "~g:bw")],
+                    [Btn("🛡 Safe mode: " + ("On" if s["safe"] else "Off"), "~g:safe")],
                     [Btn("🤖 Automation rules ›", "~h:auto"), Btn("👤 Accounts ›", "~h:clouds")], nav()]))
     if name == "notify":
         s = state["settings"]
@@ -1520,7 +1537,7 @@ async def build_index():
         await asyncio.to_thread(idx_reset)
         for r in list(await remote_types()):
             p = await asyncio.create_subprocess_exec(
-                "rclone", "lsf", "-R", "--files-only", "--format", "ps", "--separator", "|", "--", r,
+                *LOW, "rclone", "lsf", "-R", "--files-only", "--format", "ps", "--separator", "|", "--", r,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
             batch = []
             async for line in p.stdout:
@@ -2107,10 +2124,15 @@ async def ui(q):
 
 
 async def monitor():
-    last = 0
+    last, beat = 0, 0
     while True:
         await asyncio.sleep(60)
         try:
+            beat += 1
+            hb.info("heartbeat ram_free=%s disk_free=%s load=%.1f running=%d", human(meminfo()["MemAvailable"]),
+                    human(shutil.disk_usage("/").free), os.getloadavg()[0], busy())
+            if busy() and beat % 2 == 0:
+                asyncio.create_task(push_log())
             for k_, h_ in list(HOLD.items()):
                 if time.time() - h_["at"] > 3600:
                     shutil.rmtree(h_["folder"], ignore_errors=True)
